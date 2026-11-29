@@ -154,9 +154,19 @@
 
         # NixOS VM tests. They need KVM, so they stay out of
         # `nix flake check` and CI: nix build .#tests.agent-nix -L
-        tests.agent-nix = import ./nix/tests/agent-nix.nix {
-          inherit pkgs k3snix imageNix closures;
-        };
+        tests = {
+          agent-nix = import ./nix/tests/agent-nix.nix {
+            inherit pkgs k3snix imageNix closures;
+          };
+        }
+        # Host-store pods on each runtime (#53): nix build .#tests.hoststore-docker -L
+        // pkgs.lib.genAttrs' [ "containerd" "docker" ] (runtime: {
+          name = "hoststore-${runtime}";
+          value = import ./nix/tests/hoststore.nix {
+            inherit pkgs k3snix imageNix closures runtime;
+            nodeModule = self.nixosModules.node;
+          };
+        });
       };
 
       apps.${system} = {

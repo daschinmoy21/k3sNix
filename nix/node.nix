@@ -146,6 +146,9 @@ in
 
     virtualisation.docker = lib.mkIf (cfg.runtime == "docker") {
       enable = true;
+      # NixOS defaults to journald, which leaves cri-dockerd no log file to
+      # link under /var/log/pods, so kubectl logs fails.
+      logDriver = "json-file";
       daemon.settings.insecure-registries = lib.optional (cfg.registry != null) cfg.registry;
     };
 
