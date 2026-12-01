@@ -56,7 +56,7 @@ Everything is pinned by the flake. Run `direnv allow` to load the dev shell, or
 `nix develop` directly.
 
 ```sh
-go test ./...
+hack/test unit              # gofmt, vet, go test -race; see docs/ci.md for every tier
 nix build .#k3snix
 nix run .#agent
 hack/e2e-k3d.sh             # three-node k3d smoke (needs Docker)
