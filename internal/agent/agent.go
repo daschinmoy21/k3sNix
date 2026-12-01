@@ -24,6 +24,7 @@ import (
 	"k3snix/internal/inventory"
 	"k3snix/internal/nar"
 	"k3snix/internal/nixbase32"
+	"k3snix/internal/procstats"
 )
 
 // DumpFunc writes the NAR serialization of storePath to w.
@@ -244,6 +245,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "k3snix_origin_bytes %d\n", originBytes)
 	fmt.Fprintf(w, "k3snix_origin_verify_failures %d\n", verifyFailures)
 	s.writeFetchMetrics(w)
+	procstats.Write(w, "k3snix")
 }
 
 // defaultMaxRequestBytes applies when Server.MaxRequestBytes is unset.

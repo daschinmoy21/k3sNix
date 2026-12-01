@@ -48,6 +48,11 @@
 # whose catalog holds the fixture and the pinned manifests. A pod naming the
 # fixture root must bind to the warm node, the extender's trace must explain
 # why, and with the extender gone a k3snix pod must still be scheduled.
+#
+# CI: with K3SNIX_E2E_ARTIFACTS=<dir>, a passing run writes
+# <dir>/metrics-k3d.json (schema in docs/ci.md, compared against main by
+# hack/compare-runs.py) and a failing run dumps cluster diagnostics into
+# <dir>/diagnostics. Reproduce any CI failure with: nix develop -c hack/test k3d
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -56,6 +61,8 @@ CLUSTER="${K3SNIX_CLUSTER_NAME:-k3snix}"
 KEEP="${K3SNIX_E2E_KEEP:-0}"
 IMAGE_TAR="${K3SNIX_IMAGE_TAR:-}"
 CLOSURES_DIR="${K3SNIX_CLOSURES_DIR:-}"
+ARTIFACTS="${K3SNIX_E2E_ARTIFACTS:-}"
+start_ts=$(date +%s)
 
 FIXTURE="testdata/e2e/e2e.json"
 PEER_HASH="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -70,7 +77,46 @@ tmp="$(mktemp -d)"
 host_agent_pid=""
 pf_pid=""
 
+# record NAME VALUE KIND UNIT — one metric for metrics-k3d.json. KIND is
+# exact (must not change), size, resource, count or time; see docs/ci.md.
+record() {
+  printf '%s\t%s\t%s\t%s\n' "$1" "${2:-null}" "$3" "$4" >>"$tmp/metrics.tsv"
+}
+
+# collect_diagnostics — everything needed to debug a failed run, into
+# $ARTIFACTS/diagnostics. Best effort: it runs from the EXIT trap.
+collect_diagnostics() {
+  local d="$ARTIFACTS/diagnostics" ns p
+  mkdir -p "$d"
+  cp "$tmp"/*.log "$d/" 2>/dev/null
+  [ -n "${KUBECONFIG:-}" ] && [ -f "$KUBECONFIG" ] || return 0
+  kubectl get nodes -o wide >"$d/nodes.txt" 2>&1
+  kubectl get pods -A -o wide >"$d/pods.txt" 2>&1
+  kubectl get events -A --sort-by=.lastTimestamp >"$d/events.txt" 2>&1
+  kubectl describe pods -A >"$d/describe-pods.txt" 2>&1
+  for ns in k3snix default; do
+    for p in $(kubectl -n "$ns" get pods -o name 2>/dev/null); do
+      kubectl -n "$ns" logs "$p" --all-containers --prefix >"$d/logs-$ns-${p#pod/}.txt" 2>&1
+      kubectl -n "$ns" logs "$p" --all-containers --prefix --previous \
+        >>"$d/logs-$ns-${p#pod/}.txt" 2>/dev/null
+    done
+  done
+  for p in $(kubectl -n k3snix get pods -l app=k3snix-agent -o name 2>/dev/null); do
+    kubectl -n k3snix exec "${p#pod/}" -- /bin/k3snix-agent \
+      -probe-url=http://127.0.0.1:9860/metrics >"$d/metrics-${p#pod/}.txt" 2>&1
+  done
+}
+
 cleanup() {
+  local rc=$?
+  set +e
+  if [ "$rc" -ne 0 ]; then
+    echo "== e2e failed (exit $rc). Reproduce locally: nix develop -c hack/test k3d" >&2
+    if [ -n "$ARTIFACTS" ]; then
+      echo "== collecting diagnostics into $ARTIFACTS/diagnostics" >&2
+      collect_diagnostics
+    fi
+  fi
   if [ -n "$pf_pid" ]; then kill "$pf_pid" >/dev/null 2>&1 || true; fi
   if [ -n "$host_agent_pid" ]; then kill "$host_agent_pid" >/dev/null 2>&1 || true; fi
   if [ "$KEEP" != "1" ]; then
@@ -283,6 +329,7 @@ for pod in $pods; do
   esac
   [ "$bytes" = "$want" ] || fail "$pod ($node, role $role): missing bytes $bytes, want $want"
   echo "  $node role=$role missing_bytes=$bytes"
+  record "e2e_missing_bytes_$role" "$bytes" exact bytes
   case "$role" in
     warm) seen_warm=1 ;;
     mid) seen_mid=1 ;;
@@ -357,6 +404,7 @@ obytes2=$(metric "$cold_pod" k3snix_origin_bytes)
 [ "$req2" -eq $((req + 2)) ] || fail "k3snix_origin_requests $req2 after NAR probe, want $((req + 2))"
 [ $((obytes2 - obytes)) -ge "$churn_size" ] ||
   fail "k3snix_origin_bytes grew by $((obytes2 - obytes)), want >= narSize $churn_size"
+record origin_nar_probe_bytes "$((obytes2 - obytes))" exact bytes
 echo "  NAR probe: $(basename "$churn_path") verified, k3snix_origin_bytes=$obytes2 (+$((obytes2 - obytes)))"
 [ "$(metric "$cold_pod" k3snix_store_paths)" = "0" ] || fail "NAR probe materialized paths on the cold node"
 
@@ -447,6 +495,7 @@ resp=$(fetch "$cold_pod" churn-v1) || fail "cold fetch of churn-v1"
 [ $(($(metric "$cold_pod" k3snix_origin_bytes) - origin0)) = "$v1_bytes" ] ||
   fail "k3snix_origin_bytes on cold did not grow by $v1_bytes"
 assert_fetched "$cold_pod" churn-v1
+record fetch_cold_churn_v1_origin_bytes "$(jq -r '.origin_bytes' <<<"$resp")" exact bytes
 echo "  cold: churn-v1 $v1_bytes bytes from the origin, every NAR matches its narHash"
 
 # 2. The mid agent gets the same closure from the cold agent.
@@ -456,6 +505,7 @@ resp=$(fetch "$mid_pod" churn-v1) || fail "mid fetch of churn-v1"
 [ "$(jq -r '.origin_bytes' <<<"$resp")" = "0" ] || fail "mid fetch used the origin: $resp"
 [ "$(metric "$mid_pod" k3snix_origin_bytes)" = "$origin0" ] || fail "mid origin counter moved"
 assert_fetched "$mid_pod" churn-v1
+record fetch_mid_churn_v1_peer_bytes "$(jq -r '.peer_bytes' <<<"$resp")" exact bytes
 echo "  mid: churn-v1 $v1_bytes bytes from peer $(jq -r '.fetched[0].source' <<<"$resp" | cut -d' ' -f2), 0 from the origin"
 
 # 3. Upgrading mid to churn-v2 moves only the delta.
@@ -467,6 +517,8 @@ v2_bytes=$(manifest_bytes churn-v2)
 [ "$fetched" -lt "$v2_bytes" ] || fail "churn-v2 fetched the whole closure ($fetched of $v2_bytes)"
 [ "$(jq -r '.local_hits' <<<"$resp")" -gt 0 ] || fail "churn-v2 had no local hits: $resp"
 assert_fetched "$mid_pod" churn-v2
+record fetch_mid_churn_v2_fetched_bytes "$fetched" exact bytes
+record fetch_mid_churn_v2_local_hits "$(jq -r '.local_hits' <<<"$resp")" exact paths
 echo "  mid: churn-v2 upgrade fetched $fetched of $v2_bytes bytes (predicted $predicted), $(jq -r '.local_hits' <<<"$resp") paths local"
 
 # 4. Two concurrent fetches of one closure download every path once.
@@ -483,6 +535,7 @@ together=$(( $(jq -r '.fetched_bytes' "$tmp/fetch-a1.json") + $(jq -r '.fetched_
 [ $(($(metric "$warm_pod" k3snix_origin_bytes) - origin0)) = "$a_bytes" ] ||
   fail "warm origin bytes grew by $(($(metric "$warm_pod" k3snix_origin_bytes) - origin0)), want $a_bytes"
 assert_fetched "$warm_pod" share-a
+record fetch_concurrent_share_a_bytes "$together" exact bytes
 echo "  warm: two concurrent share-a fetches moved $together bytes for a $a_bytes-byte closure"
 for pod in "$cold_pod" "$mid_pod" "$warm_pod"; do
   [ "$(metric "$pod" k3snix_fetch_verify_failures)" = "0" ] || fail "$pod rejected a NAR"
@@ -546,6 +599,8 @@ warm_score=$(jq -r --arg n "$warm_node" '.nodes[] | select(.node == $n) | .score
 [ "$warm_score" = "10" ] || fail "warm node $warm_node scored $warm_score, want 10"
 [ "$(jq '[.nodes[] | select(.score == 10)] | length' <<<"$trace")" = "1" ] ||
   fail "more than one node scored 10: $trace"
+record placement_warm_node_score "$warm_score" exact score
+record placement_nodes_scoring_10 "$(jq '[.nodes[] | select(.score == 10)] | length' <<<"$trace")" exact nodes
 echo "  k3snix-placed -> $placed (warm, score 10; the other nodes miss bytes)"
 
 # With the extender gone, the k3snix profile must still schedule pods with
@@ -582,6 +637,7 @@ out=$(kubectl logs hello -c app)
 [ "$out" = "Hello, world!" ] || fail "hello printed '$out'"
 init=$(kubectl logs hello -c k3snix-fetch)
 [ "$(jq -r '.fetched_bytes' <<<"$init")" = "0" ] || fail "hello fetched bytes on a warm node: $init"
+record hoststore_hello_fetched_bytes "$(jq -r '.fetched_bytes' <<<"$init")" exact bytes
 echo "  hello on $warm_node: '$out', init fetch moved 0 bytes ($(jq -r '.local_hits' <<<"$init") paths local)"
 
 # 2. coreutils: the warm node holds most of it through hello's libraries.
@@ -593,6 +649,7 @@ kubectl wait --for=condition=Ready pod/tools --timeout=180s ||
 init=$(kubectl logs tools -c k3snix-fetch)
 [ "$(jq -r '.predicted_bytes' <<<"$init")" = "$want_missing" ] || fail "tools predicted bytes: $init, missing_bytes said $want_missing"
 [ "$(jq -r '.fetched_bytes' <<<"$init")" = "$want_missing" ] || fail "tools fetched more than the missing bytes: $init"
+record hoststore_tools_fetched_bytes "$want_missing" exact bytes
 echo "  tools on $warm_node: fetched $want_missing of $(manifest_bytes share-b) bytes, the rest shared with hello"
 
 tools_root=$(jq -r '.root' "$CLOSURES_DIR/manifests/share-b.json")
@@ -618,7 +675,82 @@ jq -e --arg p "$hello_root" '.removed | index($p)' <<<"$gc" >/dev/null || fail "
 resp=$(probe "$warm_pod" http://127.0.0.1:9860/v1/missing_bytes '{"label":"share-b"}')
 [ "$(jq -r '.bytes' <<<"$resp")" = "0" ] || fail "gc removed paths tools needs: $resp"
 kubectl exec tools -c app -- "$tools_root/bin/true" || fail "tools broke after gc"
+record gc_removed_paths "$(jq '.removed | length' <<<"$gc")" exact paths
+record gc_removed_bytes "$(jq -r '.removed_bytes' <<<"$gc")" exact bytes
 echo "  gc removed $(jq '.removed | length' <<<"$gc") unrooted paths ($(jq -r '.removed_bytes' <<<"$gc") bytes), hello among them; tools still runs"
 kubectl delete pod tools --wait=false >/dev/null
+
+# --- resources and sizes ------------------------------------------------------
+
+echo "== resource and size metrics"
+
+# prom_max/prom_sum NAME FILE... — over Prometheus text dumps.
+prom_max() {
+  local n="$1"
+  shift
+  awk -v m="$n" '$1 == m && (v == "" || $2 + 0 > v + 0) { v = $2 } END { print (v == "" ? "null" : v) }' "$@"
+}
+prom_sum() {
+  local n="$1"
+  shift
+  awk -v m="$n" '$1 == m { v += $2; seen = 1 } END { print (seen ? v : "null") }' "$@"
+}
+
+for pod in $pods; do
+  probe "$pod" http://127.0.0.1:9860/metrics >"$tmp/agent-metrics-$pod.txt" || true
+done
+agent_dumps=("$tmp"/agent-metrics-*.txt)
+record agent_resident_bytes_max "$(prom_max k3snix_process_resident_bytes "${agent_dumps[@]}")" resource bytes
+record agent_heap_inuse_bytes_max "$(prom_max k3snix_go_heap_inuse_bytes "${agent_dumps[@]}")" resource bytes
+record agent_goroutines_max "$(prom_max k3snix_go_goroutines "${agent_dumps[@]}")" count goroutines
+record agent_open_fds_max "$(prom_max k3snix_process_open_fds "${agent_dumps[@]}")" count fds
+record fetch_verify_failures_total "$(prom_sum k3snix_fetch_verify_failures "${agent_dumps[@]}")" exact count
+record nar_hash_mismatches_total "$(prom_sum k3snix_nar_hash_mismatches "${agent_dumps[@]}")" exact count
+
+ext_url=http://k3snix-extender.k3snix.svc.cluster.local:9870/metrics
+if probe "$warm_pod" "$ext_url" >"$tmp/extender-metrics.txt" 2>/dev/null; then
+  record extender_resident_bytes "$(prom_max k3snix_extender_process_resident_bytes "$tmp/extender-metrics.txt")" resource bytes
+  record extender_heap_inuse_bytes "$(prom_max k3snix_extender_go_heap_inuse_bytes "$tmp/extender-metrics.txt")" resource bytes
+  record extender_goroutines "$(prom_max k3snix_extender_go_goroutines "$tmp/extender-metrics.txt")" count goroutines
+  record extender_open_fds "$(prom_max k3snix_extender_process_open_fds "$tmp/extender-metrics.txt")" count fds
+fi
+
+# Working set and CPU per pod from the kubelet summary API, which reports
+# the same way on every runtime. CPU is the agents' total over the run.
+for node in $(kubectl get nodes -o name); do
+  kubectl get --raw "/api/v1/nodes/${node#node/}/proxy/stats/summary" 2>/dev/null |
+    jq -c '.pods[] | select(.podRef.namespace == "k3snix")
+      | {pod: .podRef.name, ws: .memory.workingSetBytes, cpu: .cpu.usageCoreNanoSeconds}' || true
+done >"$tmp/summary.jsonl"
+record agent_working_set_bytes_max "$(jq -s '[.[] | select(.pod | startswith("k3snix-agent")) | .ws // empty] | max // null' "$tmp/summary.jsonl")" resource bytes
+record agent_cpu_seconds_total "$(jq -s '[.[] | select(.pod | startswith("k3snix-agent")) | .cpu // empty] | if length > 0 then (add / 1e6 | round / 1000) else null end' "$tmp/summary.jsonl")" resource seconds
+record extender_working_set_bytes "$(jq -s '[.[] | select(.pod | startswith("k3snix-extender")) | .ws // empty] | max // null' "$tmp/summary.jsonl")" resource bytes
+
+# Peak memory of each agent pod's cgroup, read on the host side of the k3d
+# node containers. Not every kernel or cgroup layout exposes it.
+peak=null
+for pod in $pods; do
+  uid=$(kubectl -n k3snix get pod "$pod" -o jsonpath='{.metadata.uid}')
+  dir=$(find /sys/fs/cgroup -maxdepth 8 -type d \( -name "pod$uid" -o -name "*pod${uid//-/_}.slice" \) 2>/dev/null | head -n 1) || true
+  if [ -n "$dir" ] && [ -r "$dir/memory.peak" ]; then
+    v=$(cat "$dir/memory.peak")
+    if [ "$peak" = null ] || [ "$v" -gt "$peak" ]; then peak=$v; fi
+  fi
+done
+record agent_memory_peak_bytes_max "$peak" resource bytes
+
+record image_k3snix_dev_bytes "$(stat -L -c %s "$IMAGE_TAR" 2>/dev/null || echo null)" size bytes
+if bin=$(nix build .#k3snix --no-link --print-out-paths 2>/dev/null); then
+  record binary_k3snix_agent_bytes "$(stat -L -c %s "$bin/bin/k3snix-agent")" size bytes
+  record binary_k3snix_extender_bytes "$(stat -L -c %s "$bin/bin/k3snix-extender")" size bytes
+  record closure_k3snix_bytes "$(nix path-info -S "$bin" | awk '{print $2}')" size bytes
+fi
+record suite_seconds "$(($(date +%s) - start_ts))" time seconds
+
+if [ -n "$ARTIFACTS" ]; then
+  mkdir -p "$ARTIFACTS"
+  python3 -I hack/metrics-json.py --suite k3d --note "fallback_origin=$FALLBACK" \
+    "$tmp/metrics.tsv" "$ARTIFACTS/metrics-k3d.json"
+fi
 
 echo "== e2e smoke passed (fallback=$FALLBACK)"

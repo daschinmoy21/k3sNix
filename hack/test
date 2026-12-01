@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# hack/test — one entry point for every test tier. CI runs exactly these
+# commands, so any CI failure reproduces locally with the same line.
+#
+#   hack/test unit           gofmt, go vet, go test (-race when cgo works)
+#   hack/test scripts        shell syntax, workflow-side Python tests
+#   hack/test k3d            three-node k3d smoke (needs Docker)
+#   hack/test vm --list      NixOS VM tests this flake defines
+#   hack/test vm [NAME...]   run VM tests (all when no NAME; needs /dev/kvm)
+#   hack/test all            unit, scripts, k3d, then vm
+#
+# K3SNIX_E2E_ARTIFACTS=<dir> makes k3d and vm write metrics-*.json and, on
+# failure, diagnostics there; hack/compare-runs.py compares two such dirs.
+# Tools come from the flake: outside `nix develop` the script re-runs
+# itself inside it.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+usage() {
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+}
+
+# need TOOL ARGS... — re-run this script inside the dev shell when TOOL is
+# not on PATH.
+need() {
+  local tool="$1"
+  shift
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    [ -z "${IN_NIX_SHELL:-}" ] || { echo "$tool missing even in the dev shell" >&2; exit 1; }
+    exec nix develop -c "$0" "$@"
+  fi
+}
+
+unit() {
+  local unformatted
+  unformatted=$(gofmt -l .)
+  if [ -n "$unformatted" ]; then
+    echo "gofmt needed on:" >&2
+    echo "$unformatted" >&2
+    return 1
+  fi
+  go vet ./...
+  if CGO_ENABLED=1 go env CC >/dev/null 2>&1 && command -v "$(go env CC)" >/dev/null 2>&1; then
+    CGO_ENABLED=1 go test -race -count=1 ./...
+  else
+    echo "== no C compiler: running go test without -race" >&2
+    go test -count=1 ./...
+  fi
+}
+
+scripts() {
+  local f
+  for f in hack/*.sh hack/lib/*.sh hack/test; do
+    bash -n "$f"
+  done
+  python3 -I hack/compare_runs_test.py
+}
+
+vm_list() {
+  local json
+  json=$(nix eval --json "${K3SNIX_FLAKE:-.}#tests" --apply builtins.attrNames 2>/dev/null) || return 0
+  python3 -I -c 'import json, sys; print("\n".join(json.loads(sys.argv[1])))' "$json"
+}
+
+vm() {
+  if [ "${1:-}" = "--list" ]; then
+    vm_list
+    return 0
+  fi
+  local names=("$@") name out drv failed=()
+  if [ "${#names[@]}" -eq 0 ]; then
+    mapfile -t names < <(vm_list)
+  fi
+  if [ "${#names[@]}" -eq 0 ]; then
+    echo "== no VM tests in this flake (.#tests is empty or missing)"
+    return 0
+  fi
+  if [ ! -w /dev/kvm ]; then
+    echo "== warning: /dev/kvm is not writable; QEMU falls back to emulation and the tests will crawl" >&2
+  fi
+  local artifacts="${K3SNIX_E2E_ARTIFACTS:-$(mktemp -d)}"
+  mkdir -p "$artifacts"
+  for name in "${names[@]}"; do
+    out="$artifacts/vm-$name"
+    mkdir -p "$out"
+    echo "== VM test $name (output in $out)"
+    # The driver runs outside the build sandbox: a failing test still
+    # leaves its logs and anything it copied out, and a cached result
+    # can never skip the run.
+    drv=$(nix build --no-link --print-out-paths -L "${K3SNIX_FLAKE:-.}#tests.$name.driver")
+    if ! "$drv/bin/nixos-test-driver" -o "$out" 2>&1 | tee "$out/driver.log"; then
+      failed+=("$name")
+      echo "== VM test $name failed. Reproduce locally: hack/test vm $name" >&2
+    fi
+  done
+  if [ "${#failed[@]}" -gt 0 ]; then
+    echo "== failed VM tests: ${failed[*]}" >&2
+    return 1
+  fi
+}
+
+[ $# -ge 1 ] || usage
+cmd="$1"
+shift
+case "$cmd" in
+  unit)
+    need go unit "$@"
+    unit
+    ;;
+  scripts) scripts ;;
+  k3d)
+    need k3d k3d "$@"
+    exec hack/e2e-k3d.sh
+    ;;
+  vm) vm "$@" ;;
+  all)
+    need k3d all "$@"
+    unit
+    scripts
+    hack/e2e-k3d.sh
+    vm
+    ;;
+  -h | --help | help) usage ;;
+  *) usage ;;
+esac

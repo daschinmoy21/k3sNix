@@ -1,0 +1,42 @@
+# Regression thresholds for hack/compare-runs.py (main vs PR).
+#
+# Every metric has a kind (see docs/ci.md). Higher is worse for every kind
+# except exact, where any change at all fails: exact metrics are byte
+# counters and placement decisions, which are deterministic.
+#
+#   warn_pct / fail_pct  growth over main, in percent
+#   warn_abs / fail_abs  growth over main, in the metric's unit
+#   min_abs              growth below this is noise and always passes
+#
+# A metric can override its kind's limits under [metrics."<suite>/<name>"].
+# A PR labelled expected-metrics-change still gets the table but never fails.
+
+[kinds.exact]
+fail_any_change = true
+
+# Image and binary sizes are reproducible for a given flake.lock.
+[kinds.size]
+warn_pct = 1
+fail_pct = 5
+
+# Memory and CPU on a shared runner move by a few percent between runs, so
+# only large growth fails. The DaemonSet runs on every node: keep it lean.
+[kinds.resource]
+warn_pct = 10
+fail_pct = 50
+min_abs = 1048576
+
+# Goroutines and open file descriptors once idle: growth hints at a leak.
+[kinds.count]
+warn_abs = 2
+fail_abs = 20
+
+# Wall time on shared runners is noise; it only ever warns.
+[kinds.time]
+warn_pct = 25
+
+# CPU seconds are small numbers, so min_abs is in seconds here.
+[metrics."k3d/agent_cpu_seconds_total"]
+warn_pct = 20
+fail_pct = 100
+min_abs = 1.0

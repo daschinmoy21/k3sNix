@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"k3snix/internal/closure"
+	"k3snix/internal/procstats"
 )
 
 // RootAnnotation names the pod's root store path. The extender looks the
@@ -93,6 +94,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "k3snix_extender_unknown_closure_total %d\n", unknown)
 	fmt.Fprintf(w, "k3snix_extender_agent_errors_total %d\n", agentErrs)
 	fmt.Fprintf(w, "k3snix_extender_prioritize_seconds_sum %g\n", float64(latency)/1e6)
+	procstats.Write(w, "k3snix_extender")
 }
 
 func decodeArgs(w http.ResponseWriter, r *http.Request) (Args, bool) {
