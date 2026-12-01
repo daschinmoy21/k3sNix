@@ -4,9 +4,9 @@
     hack/compare-runs.py [--base PATH] --head PATH [--thresholds TOML]
                          [--out FILE] [--allow-regressions]
 
-PATH is a metrics-<suite>.json file or a directory holding several. With
-no --base, or a base without metrics, the report lists the head values
-only. The exit status is 1 when a metric regressed past its fail limit,
+PATH is a metrics-<suite>.json file or a directory holding several. Only
+suites present in --head are compared. With no --base, or a base without
+metrics for those suites, the report lists the head values only. The exit status is 1 when a metric regressed past its fail limit,
 unless --allow-regressions is given; 2 on bad input.
 
 The first line of the report is the marker CI uses to find and update its
@@ -225,6 +225,11 @@ def main(argv=None):
         print(f"compare-runs: no metrics-*.json under {args.head}", file=sys.stderr)
         return 2
 
+    # Only suites this run measured are compared: a PR whose paths ran k3d
+    # alone must not report main's bench metrics as removed.
+    head_suites = {d["suite"] for d in head_docs}
+    base_docs = [d for d in base_docs if d["suite"] in head_suites]
+    base = {k: v for k, v in base.items() if k.split("/", 1)[0] in head_suites}
     rows = compare(base, head, thresholds) if base_docs else compare({}, head, thresholds)
     if not base_docs:
         for r in rows:

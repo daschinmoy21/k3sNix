@@ -296,14 +296,15 @@ jobs:
           ids=$(gh run list --repo "$REPO" --workflow e2e.yml --branch main --limit 40 \
             --json databaseId,event,status \
             --jq '.[] | select(.event != "pull_request" and .status == "completed") | .databaseId')
-          for id in $ids; do
-            for name in e2e-metrics-k3d e2e-metrics-bench e2e-metrics-vm; do
-              gh run download "$id" --repo "$REPO" -n "$name" -D "base/$name" 2>/dev/null || true
+          # Each suite's baseline is the newest main run that has that
+          # suite's metrics: path filters mean one run may have only some.
+          for name in e2e-metrics-k3d e2e-metrics-bench e2e-metrics-vm; do
+            for id in $ids; do
+              if gh run download "$id" --repo "$REPO" -n "$name" -D "base/$name" 2>/dev/null; then
+                echo "baseline for $name: run $id"
+                break
+              fi
             done
-            if find base -name 'metrics-*.json' | grep -q .; then
-              echo "baseline: run $id"
-              break
-            fi
           done
       - name: compare
         id: compare

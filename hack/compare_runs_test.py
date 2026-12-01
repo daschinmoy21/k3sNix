@@ -182,6 +182,44 @@ class ReportTest(unittest.TestCase):
         self.assertIn("✅ no regressions", md)
 
 
+class SuiteScopeTest(unittest.TestCase):
+    def test_base_suites_missing_from_head_are_ignored(self):
+        root = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, root, True)
+        base, head = os.path.join(root, "base"), os.path.join(root, "head")
+        os.makedirs(base)
+        os.makedirs(head)
+        m = {"fetch_bytes": (1000, "exact", "bytes")}
+        for suite in ("k3d", "bench"):
+            with open(os.path.join(base, f"metrics-{suite}.json"), "w") as f:
+                json.dump(doc(m, suite=suite), f)
+        with open(os.path.join(head, "metrics-k3d.json"), "w") as f:
+            json.dump(doc(m, suite="k3d"), f)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cr.main(["--base", base, "--head", head, "--thresholds", THRESHOLDS])
+        md = out.getvalue()
+        self.assertEqual(code, 0, md)
+        self.assertIn("✅ no regressions", md)
+        self.assertNotIn("bench", md)
+
+    def test_suite_only_in_head_has_no_baseline(self):
+        root = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, root, True)
+        base, head = os.path.join(root, "base"), os.path.join(root, "head")
+        os.makedirs(base)
+        os.makedirs(head)
+        with open(os.path.join(base, "metrics-k3d.json"), "w") as f:
+            json.dump(doc({"a": (1, "exact", "bytes")}, suite="k3d"), f)
+        with open(os.path.join(head, "metrics-bench.json"), "w") as f:
+            json.dump(doc({"b": (2, "exact", "bytes")}, suite="bench"), f)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cr.main(["--base", base, "--head", head, "--thresholds", THRESHOLDS])
+        self.assertEqual(code, 0)
+        self.assertIn("No baseline from main yet", out.getvalue())
+
+
 class MetricsJsonTest(unittest.TestCase):
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
