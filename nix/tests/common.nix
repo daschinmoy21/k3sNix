@@ -1,0 +1,62 @@
+# Shared by the NixOS VM tests: the origin VM, and Python helpers that each
+# testScript starts with.
+{
+  pkgs,
+  k3snix,
+  closures,
+}:
+{
+  # Holds the pinned closures and serves them, -catalog-only, like the
+  # cluster origin. The manifests reference every path they describe, so the
+  # origin's store holds all of them.
+  origin = {
+    virtualisation.useNixStoreImage = true;
+    virtualisation.writableStore = true;
+    virtualisation.memorySize = 512;
+    networking.firewall.allowedTCPPorts = [ 9877 ];
+    environment.etc."k3snix-catalog".source = "${closures}/manifests";
+    systemd.services.k3snix-origin = {
+      wantedBy = [ "multi-user.target" ];
+      path = [ pkgs.nix ];
+      serviceConfig.ExecStart = "${k3snix}/bin/k3snix-agent -listen=:9877 -store=/nix/store -catalog=${closures}/manifests -catalog-only";
+    };
+  };
+
+  pythonHelpers = ''
+    import json
+
+
+    def copy_catalog(dst):
+        # Copied from the origin as text: naming the manifests in a test
+        # script would put every path they reference into each VM's store
+        # (the driver adds the script's references), leaving nothing to fetch.
+        dst.succeed("mkdir -p /catalog")
+        manifests = {}
+        for name in origin.succeed("ls /etc/k3snix-catalog").split():
+            data = origin.succeed(f"cat /etc/k3snix-catalog/{name}")
+            dst.succeed(f"cat > /catalog/{name} <<'EOF'\n{data}\nEOF")
+            manifests[name.removesuffix(".json")] = json.loads(data)
+        return manifests
+
+
+    def hoststore_pod(template, name, root, command, scheduler, node=None):
+        # deploy/examples/hello-hoststore.yaml for a Nix node, with the
+        # k3snix:nix image and the host's /nix/store. Every swap must match,
+        # so a change to the example fails here and not as a pod timeout.
+        swaps = [
+            ("name: hoststore-app", f"name: {name}"),
+            ("k3snix.io/root: ROOT", f"k3snix.io/root: {root}"),
+            ('command: ["$(ROOT)/bin/hello"]', f"command: {json.dumps(command)}"),
+            ("schedulerName: k3snix", f"schedulerName: {scheduler}"),
+            ("image: k3snix:dev", "image: k3snix:nix"),
+            ("path: /var/lib/k3snix/store", "path: /nix/store"),
+        ]
+        if node:
+            swaps.append(("restartPolicy: Never",
+                          f"restartPolicy: Never\n  nodeSelector:\n    kubernetes.io/hostname: {node}"))
+        for old, new in swaps:
+            assert old in template, f"{old!r} is no longer in deploy/examples/hello-hoststore.yaml"
+            template = template.replace(old, new)
+        return template
+  '';
+}

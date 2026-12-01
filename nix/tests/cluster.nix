@@ -8,8 +8,9 @@
 #   default-hoststore  pods with the default scheduler
 #
 # Checks, by counters and the extender's trace:
-#   - a warm worker is missing none of hello and cold workers are missing
-#     bytes; the k3snix pod lands on a node with the top extender score
+#   - a k3snix pod whose closure only the warm worker holds lands there,
+#     scored 10 against 0; for hello, which every NixOS node mostly holds
+#     already, the warm worker is missing none and the cold ones some
 #   - a default-hoststore pod on a cold worker fetches hello from the warm
 #     peer, not the origin
 #   - hello and coreutils run under both arms from a read-only store
@@ -28,6 +29,7 @@
 }:
 let
   lib = pkgs.lib;
+  common = import ./common.nix { inherit pkgs k3snix closures; };
 
   # Pause, CoreDNS and the rest of K3s's own images; the VMs have no
   # registry access.
@@ -108,18 +110,7 @@ pkgs.testers.runNixOSTest {
   name = "k3snix-cluster-${runtime}";
 
   nodes = {
-    origin = {
-      virtualisation.useNixStoreImage = true;
-      virtualisation.writableStore = true;
-      virtualisation.memorySize = 512;
-      networking.firewall.allowedTCPPorts = [ 9877 ];
-      environment.etc."k3snix-catalog".source = "${closures}/manifests";
-      systemd.services.k3snix-origin = {
-        wantedBy = [ "multi-user.target" ];
-        path = [ pkgs.nix ];
-        serviceConfig.ExecStart = "${k3snix}/bin/k3snix-agent -listen=:9877 -store=/nix/store -catalog=${closures}/manifests -catalog-only";
-      };
-    };
+    origin = common.origin;
     server = {
       imports = [ (k3sNode "server") ];
       environment.etc."k3snix/namespace.yaml".source = ../../deploy/00-namespace.yaml;
@@ -134,7 +125,8 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import json, re
+    ${common.pythonHelpers}
+    import re
 
     runtime = "${runtime}"
     workers = {m.name: m for m in [worker1, worker2, worker3]}
@@ -168,17 +160,13 @@ pkgs.testers.runNixOSTest {
         print(ips)
         assert len(set(ips.values())) == 4, ips
 
-    # Copied as text: naming the manifests in this script would put their
-    # paths into every VM's store (see agent-nix.nix).
-    server.succeed("mkdir -p /catalog")
-    manifests = {}
-    for name in origin.succeed("ls /etc/k3snix-catalog").split():
-        data = origin.succeed(f"cat /etc/k3snix-catalog/{name}")
-        server.succeed(f"cat > /catalog/{name} <<'EOF'\n{data}\nEOF")
-        manifests[name.removesuffix(".json")] = json.loads(data)
+    manifests = copy_catalog(server)
     hello_root = manifests["share-a"]["root"]
     tools_root = manifests["share-b"]["root"]
     canary_root = manifests["unrelated-a"]["root"]
+    # Outside every node's system closure, unlike hello and coreutils, so a
+    # cold node is missing all of it and scores 0.
+    placed_root = manifests["unrelated-b"]["root"]
     for w in workers.values():
         w.fail(f"test -e {hello_root}")
 
@@ -201,16 +189,7 @@ pkgs.testers.runNixOSTest {
     pod_yaml = server.succeed("cat /etc/k3snix/pod.yaml")
 
     def run_pod(name, root, command, scheduler, node=None):
-        y = (pod_yaml.replace("name: hoststore-app", f"name: {name}")
-             .replace("k3snix.io/root: ROOT", f"k3snix.io/root: {root}")
-             .replace('command: ["$(ROOT)/bin/hello"]', f"command: {json.dumps(command)}")
-             .replace("schedulerName: k3snix", f"schedulerName: {scheduler}")
-             .replace("image: k3snix:dev", "image: k3snix:nix")
-             .replace("path: /var/lib/k3snix/store", "path: /nix/store"))
-        if node:
-            y = y.replace("restartPolicy: Never",
-                          f"restartPolicy: Never\n  nodeSelector:\n    kubernetes.io/hostname: {node}")
-        apply(y)
+        apply(hoststore_pod(pod_yaml, name, root, command, scheduler, node))
 
     def pod_node(name):
         return kubectl(f"get pod {name} -o jsonpath='{{.spec.nodeName}}'").strip()
@@ -224,6 +203,14 @@ pkgs.testers.runNixOSTest {
                 return json.loads(line.split("prioritize ", 1)[1])
         return None
 
+    def bare_pod(name, root):
+        # A k3snix pod that only gets placed: no init fetch, no store mount.
+        return ("apiVersion: v1\nkind: Pod\nmetadata:\n"
+                f"  name: {name}\n  annotations:\n    k3snix.io/root: {root}\n"
+                "spec:\n  schedulerName: k3snix\n  restartPolicy: Never\n  containers:\n"
+                "    - name: c\n      image: k3snix:nix\n      imagePullPolicy: Never\n"
+                '      command: ["/bin/bash", "-c", "true"]\n')
+
     def wait_phase(pod, phase="Succeeded"):
         server.wait_until_succeeds(
             f"kubectl get pod {pod} -o jsonpath='{{.status.phase}}' | grep -x {phase}", timeout=300)
@@ -231,13 +218,9 @@ pkgs.testers.runNixOSTest {
     with subtest("the k3snix scheduler reaches the extender"):
         # The extender is ignorable: until the scheduler reaches its Service,
         # k3snix pods are placed without it. Wait for a scored canary.
-        canary = ("apiVersion: v1\nkind: Pod\nmetadata:\n  name: canary\n  annotations:\n"
-                  f"    k3snix.io/root: {canary_root}\nspec:\n  schedulerName: k3snix\n"
-                  "  restartPolicy: Never\n  containers:\n    - name: c\n      image: k3snix:nix\n"
-                  '      imagePullPolicy: Never\n      command: ["/bin/bash", "-c", "true"]\n')
         for _ in range(30):
             server.succeed("kubectl delete pod canary --ignore-not-found --wait=true")
-            apply(canary)
+            apply(bare_pod("canary", canary_root))
             try:
                 server.wait_until_succeeds("kubectl get pod canary -o jsonpath='{.spec.nodeName}' | grep .", timeout=60)
             except Exception:
@@ -257,6 +240,20 @@ pkgs.testers.runNixOSTest {
             "curl -sSf -X POST http://127.0.0.1:9860/v1/fetch -d '{\"label\":\"share-a\"}'"))
         print(json.dumps({k: v for k, v in r.items() if k != "fetched"}))
         assert r["fetched_bytes"] > 0 and r["origin_bytes"] == r["fetched_bytes"] and r["peer_bytes"] == 0, r
+
+    with subtest("k3snix arm: a closure only one worker holds is placed there"):
+        # shortcut: needs the extender's pure byte score; once #74 lands, add
+        # -scale-bytes=0 to its args or every node scores 10 for this tiny closure.
+        r = json.loads(workers[warm].succeed(
+            "curl -sSf -X POST http://127.0.0.1:9860/v1/fetch -d '{\"label\":\"unrelated-b\"}'"))
+        assert r["fetched_bytes"] > 0, r
+        apply(bare_pod("placed", placed_root))
+        wait_phase("placed")
+        t = trace("placed")
+        print(json.dumps(t))
+        scores = {n["node"]: n["score"] for n in t["nodes"]}
+        assert scores == {w: (10 if w == warm else 0) for w in workers}, scores
+        assert pod_node("placed") == warm, (pod_node("placed"), scores)
 
     with subtest("k3snix arm: the extender scores the warm worker highest"):
         run_pod("hello-k3snix", hello_root, ["$(ROOT)/bin/hello"], "k3snix")

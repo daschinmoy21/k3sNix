@@ -25,6 +25,8 @@
   runtime,
 }:
 let
+  common = import ./common.nix { inherit pkgs k3snix closures; };
+
   # A tarball, so the image's contents load into the runtime, not the store.
   pauseImage = pkgs.dockerTools.buildImage {
     name = "test.local/pause";
@@ -40,17 +42,7 @@ pkgs.testers.runNixOSTest {
   name = "k3snix-hoststore-${runtime}";
 
   nodes = {
-    origin = {
-      virtualisation.useNixStoreImage = true;
-      virtualisation.writableStore = true;
-      networking.firewall.allowedTCPPorts = [ 9877 ];
-      environment.etc."k3snix-catalog".source = "${closures}/manifests";
-      systemd.services.k3snix-origin = {
-        wantedBy = [ "multi-user.target" ];
-        path = [ pkgs.nix ];
-        serviceConfig.ExecStart = "${k3snix}/bin/k3snix-agent -listen=:9877 -store=/nix/store -catalog=${closures}/manifests -catalog-only";
-      };
-    };
+    origin = common.origin;
 
     node = {
       imports = [ nodeModule ];
@@ -86,7 +78,8 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import json, re
+    ${common.pythonHelpers}
+    import re
 
     runtime = "${runtime}"
     roots = "/nix/var/nix/gcroots/k3snix"
@@ -96,14 +89,7 @@ pkgs.testers.runNixOSTest {
     node.wait_for_unit("k3s.service")
     node.wait_until_succeeds("kubectl get node node -o name")
 
-    # Copied as text: naming the manifests in this script would put every
-    # path they reference into the node's store (see agent-nix.nix).
-    node.succeed("mkdir -p /catalog")
-    manifests = {}
-    for name in origin.succeed("ls /etc/k3snix-catalog").split():
-        data = origin.succeed(f"cat /etc/k3snix-catalog/{name}")
-        node.succeed(f"cat > /catalog/{name} <<'EOF'\n{data}\nEOF")
-        manifests[name.removesuffix(".json")] = json.loads(data)
+    manifests = copy_catalog(node)
     hello_root = manifests["share-a"]["root"]
     tools_root = manifests["share-b"]["root"]
     node.fail(f"test -e {hello_root}")
@@ -137,12 +123,7 @@ pkgs.testers.runNixOSTest {
     pod_yaml = node.succeed("cat /etc/k3snix-pod.yaml")
 
     def run_pod(name, root, command):
-        y = (pod_yaml.replace("name: hoststore-app", f"name: {name}")
-             .replace("k3snix.io/root: ROOT", f"k3snix.io/root: {root}")
-             .replace('command: ["$(ROOT)/bin/hello"]', f"command: {json.dumps(command)}")
-             .replace("schedulerName: k3snix", "schedulerName: default-scheduler")
-             .replace("image: k3snix:dev", "image: k3snix:nix")
-             .replace("path: /var/lib/k3snix/store", "path: /nix/store"))
+        y = hoststore_pod(pod_yaml, name, root, command, "default-scheduler")
         node.succeed(f"kubectl apply -f - <<'EOF'\n{y}\nEOF")
 
     def init_reply(name):
