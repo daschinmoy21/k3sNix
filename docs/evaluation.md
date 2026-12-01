@@ -173,7 +173,19 @@ between nodes, runtime, arm, image granularity, scenario, and the git commit.
 
 ## Run plan
 
-- `local`: every arm and runtime once, as a correctness pass.
+- `local`: every arm and runtime once, as a correctness pass. For the
+  host-store arms this is `nix build .#tests.cluster-containerd` and
+  `.#tests.cluster-docker`: one server and three workers from
+  `nixosModules.node`, the agent, extender and second scheduler from
+  `deploy/`, and extender placement, peer-first fetch and GC roots checked by
+  counters and the extender trace. `vanilla` and `lrscheduler` join once
+  their images and registry exist (#56, #57).
+
+  On NixOS nodes the pinned hello and coreutils closures are almost all in
+  every node's system closure already (a cold node misses 280 KB of hello's
+  38 MB), so every node scores 10 and placement cannot separate them. The
+  measured scenarios need closures whose bulk is not part of the node's own
+  system.
 - `netcup`: every arm on both runtimes, all scenarios, repeated runs in
   randomised arm order.
 - `gcp`: as `netcup`, plus a bandwidth sweep (0 to 30 Mbps with `tc`, matching

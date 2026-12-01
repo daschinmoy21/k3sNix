@@ -166,6 +166,14 @@
             inherit pkgs k3snix imageNix closures runtime;
             nodeModule = self.nixosModules.node;
           };
+        })
+        # 1 server + 3 workers, both host-store arms (#54): nix build .#tests.cluster-containerd -L
+        // pkgs.lib.genAttrs' [ "containerd" "docker" ] (runtime: {
+          name = "cluster-${runtime}";
+          value = import ./nix/tests/cluster.nix {
+            inherit pkgs k3snix imageNix closures runtime;
+            nodeModule = self.nixosModules.node;
+          };
         });
       };
 
