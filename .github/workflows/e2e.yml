@@ -1,7 +1,8 @@
-# Simulated-cluster checks: the k3d smoke and the NixOS VM tests, run when
-# a change touches what they cover, plus a nightly full run. On PRs the
-# k3d run's metrics are compared with the latest run on main and posted as
-# one PR comment. See docs/ci.md.
+# Simulated-cluster checks: the k3d smoke, the production-like bench
+# workloads on k3d, and the NixOS VM tests, each run when a change touches
+# what it covers, plus a nightly full run. On PRs the runs' metrics are
+# compared with the latest run on main and posted as one PR comment. See
+# docs/ci.md and docs/workloads.md.
 #
 # Every job runs hack/test, so a failure reproduces locally with the same
 # command (printed in the log).
@@ -20,7 +21,7 @@ on:
         description: Suites to run
         type: choice
         default: all
-        options: [all, k3d, vm]
+        options: [all, k3d, bench, vm]
 
 permissions:
   contents: read
@@ -44,6 +45,7 @@ jobs:
       pull-requests: read
     outputs:
       k3d: ${{ steps.decide.outputs.k3d }}
+      bench: ${{ steps.decide.outputs.bench }}
       vm: ${{ steps.decide.outputs.vm }}
     steps:
       # On push the filter diffs against github.event.before, which a
@@ -75,6 +77,21 @@ jobs:
               - 'flake.nix'
               - 'flake.lock'
               - '.github/workflows/e2e.yml'
+            bench:
+              - 'cmd/agent/**'
+              - 'cmd/extender/**'
+              - 'internal/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'deploy/*.yaml'
+              - 'hack/bench'
+              - 'hack/test'
+              - 'hack/metrics-json.py'
+              - 'nix/workloads-bench.nix'
+              - 'nix/closures-bench.*'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/e2e.yml'
             vm:
               - 'cmd/agent/**'
               - 'cmd/extender/**'
@@ -99,32 +116,39 @@ jobs:
           SUITES: ${{ inputs.suites }}
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'e2e-full') }}
           F_K3D: ${{ steps.filter.outputs.k3d }}
+          F_BENCH: ${{ steps.filter.outputs.bench }}
           F_VM: ${{ steps.filter.outputs.vm }}
         run: |
-          k3d=false vm=false
+          k3d=false bench=false vm=false
           case "$EVENT" in
-            schedule) k3d=true vm=true ;;
+            schedule) k3d=true bench=true vm=true ;;
             workflow_dispatch)
               case "$SUITES" in
                 k3d) k3d=true ;;
+                bench) bench=true ;;
                 vm) vm=true ;;
-                *) k3d=true vm=true ;;
+                *) k3d=true bench=true vm=true ;;
               esac ;;
             *)
               if [ "$FULL" = true ]; then
-                k3d=true vm=true
+                k3d=true bench=true vm=true
               else
                 [ "$F_K3D" = true ] && k3d=true
+                [ "$F_BENCH" = true ] && bench=true
                 [ "$F_VM" = true ] && vm=true
               fi ;;
           esac
-          echo "k3d=$k3d" >>"$GITHUB_OUTPUT"
-          echo "vm=$vm" >>"$GITHUB_OUTPUT"
+          {
+            echo "k3d=$k3d"
+            echo "bench=$bench"
+            echo "vm=$vm"
+          } >>"$GITHUB_OUTPUT"
           {
             echo "### Suites"
             echo "| suite | runs |"
             echo "|---|---|"
             echo "| k3d smoke | $k3d |"
+            echo "| bench workloads (k3d) | $bench |"
             echo "| NixOS VM tests | $vm |"
           } >>"$GITHUB_STEP_SUMMARY"
 
@@ -154,6 +178,37 @@ jobs:
         with:
           name: e2e-diagnostics-k3d
           path: e2e-out/diagnostics
+          retention-days: 14
+
+  # Production-like workloads (nginx, curl, redis from pinned nixpkgs) on
+  # k3d. Exact byte counts are compared with main; times only warn, and
+  # the numbers that matter for speed come from our own machines.
+  bench:
+    needs: plan
+    if: needs.plan.outputs.bench == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      K3SNIX_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-out
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - name: bench workloads (reproduce with nix develop -c hack/test bench)
+        run: nix develop -c hack/test bench
+      - name: metrics summary
+        if: always() && hashFiles('e2e-out/metrics-*.json') != ''
+        run: python3 -I hack/compare-runs.py --head e2e-out >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: e2e-metrics-bench
+          path: e2e-out/metrics-*.json
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-diagnostics-bench
+          path: e2e-out/diagnostics-bench
           retention-days: 14
 
   vm:
@@ -212,10 +267,11 @@ jobs:
   # them, update the PR comment, and fail on a regression unless the PR is
   # labelled expected-metrics-change.
   compare:
-    needs: [plan, k3d, vm]
+    needs: [plan, k3d, bench, vm]
     if: >-
       always() && github.event_name == 'pull_request' &&
-      (needs.k3d.result == 'success' || needs.vm.result == 'success')
+      (needs.k3d.result == 'success' || needs.bench.result == 'success' ||
+      needs.vm.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -241,7 +297,7 @@ jobs:
             --json databaseId,event,status \
             --jq '.[] | select(.event != "pull_request" and .status == "completed") | .databaseId')
           for id in $ids; do
-            for name in e2e-metrics-k3d e2e-metrics-vm; do
+            for name in e2e-metrics-k3d e2e-metrics-bench e2e-metrics-vm; do
               gh run download "$id" --repo "$REPO" -n "$name" -D "base/$name" 2>/dev/null || true
             done
             if find base -name 'metrics-*.json' | grep -q .; then

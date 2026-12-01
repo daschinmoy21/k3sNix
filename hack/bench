@@ -1,0 +1,449 @@
+#!/usr/bin/env bash
+# hack/bench — production-like workloads on a three-node k3d cluster.
+#
+# The workloads are real nixpkgs software from three pinned nixos-26.05
+# commits (nix/workloads-bench.nix): nginx across a mass rebuild and a point
+# release, curl and redis sharing glibc with it, and an incompressible
+# synthetic ladder. Pods use the k3snix scheduler, fetch their closure in an
+# init container, and run from the node store mounted read-only.
+#
+# Every fetch is checked against the transfer closures-bench computed from
+# the manifests, so the byte counts are exact; placement is checked where
+# the score margin is large. Times (fetch and time to Ready) are recorded
+# but never asserted: they are only comparable on one machine.
+#
+# Scenarios, in order:
+#   cold     nginx-old on an empty cluster: every byte from the origin
+#   rebuild  roll out nginx-prev (glibc/openssl bump): no path shared, so
+#            no node scores and every byte again comes from the origin
+#   update   roll out nginx-next (nginx point release): binds to the node
+#            holding nginx-prev and fetches the one changed path
+#   curl     one-shot curl: binds to that node too (shares glibc) and
+#            fetches only what it lacks
+#   redis    a redis Deployment with a readiness probe
+#   peer     nginx-next kept off that node: fetches every path from the
+#            peer, nothing from the origin
+#   dense    incompressible ladder through /v1/fetch: v2 moves only its delta
+#   large    (K3SNIX_WORKLOAD_SET=large) a 430 MiB Python data stack, cold
+#
+# Runs anywhere k3d does: Docker, or rootless Podman through its Docker API
+# socket (picked up automatically; no KVM needed), which is how it runs on
+# our VPSes. Environment:
+#   K3SNIX_WORKLOAD_SET=bench|large  default bench
+#   K3SNIX_E2E_ARTIFACTS=<dir>       write metrics-bench.json, and
+#                                    diagnostics on failure
+#   K3SNIX_BENCH_CLUSTER=<name>      default k3snix-bench
+#   K3SNIX_E2E_KEEP=1                keep the cluster afterwards
+#
+# Reproduce a CI failure with: nix develop -c hack/test bench
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+CLUSTER="${K3SNIX_BENCH_CLUSTER:-k3snix-bench}"
+KEEP="${K3SNIX_E2E_KEEP:-0}"
+SET="${K3SNIX_WORKLOAD_SET:-bench}"
+ARTIFACTS="${K3SNIX_E2E_ARTIFACTS:-}"
+start_ts=$(date +%s)
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+for tool in docker k3d kubectl jq nix python3; do
+  command -v "$tool" >/dev/null 2>&1 || fail "missing tool: $tool (run inside 'nix develop')"
+done
+case "$SET" in
+  bench) closures_attr="closures-bench" ;;
+  large) closures_attr="closures-bench-large" ;;
+  *) fail "K3SNIX_WORKLOAD_SET=$SET: want bench or large" ;;
+esac
+
+# Rootless Podman: talk to its Docker API socket when no Docker daemon is
+# reachable, and let the kubelet run inside a user namespace.
+k3d_args=()
+if ! docker info >/dev/null 2>&1; then
+  sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
+  [ -S "$sock" ] || fail "no Docker daemon and no Podman socket at $sock (systemctl --user start podman.socket)"
+  export DOCKER_HOST="unix://$sock" DOCKER_SOCK="$sock"
+  docker info >/dev/null 2>&1 || fail "Podman socket $sock does not answer the Docker API"
+fi
+if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless ||
+  docker version --format '{{.Server.Version}}' 2>/dev/null | grep -qi podman ||
+  docker version 2>/dev/null | grep -qi podman; then
+  echo "== rootless container runtime: running the kubelet in a user namespace"
+  k3d_args+=(--k3s-arg "--kubelet-arg=feature-gates=KubeletInUserNamespace=true@all")
+fi
+
+tmp="$(mktemp -d)"
+export KUBECONFIG="$tmp/kubeconfig"
+
+record() { # record NAME VALUE KIND UNIT
+  printf '%s\t%s\t%s\t%s\n' "$1" "${2:-null}" "$3" "$4" >>"$tmp/metrics.tsv"
+}
+
+collect_diagnostics() {
+  local d="$ARTIFACTS/diagnostics-bench" ns p
+  mkdir -p "$d"
+  cp "$tmp"/*.log "$d/" 2>/dev/null
+  [ -f "$KUBECONFIG" ] || return 0
+  kubectl get nodes -o wide >"$d/nodes.txt" 2>&1
+  kubectl get pods -A -o wide >"$d/pods.txt" 2>&1
+  kubectl get events -A --sort-by=.lastTimestamp >"$d/events.txt" 2>&1
+  kubectl describe pods -A >"$d/describe-pods.txt" 2>&1
+  for ns in k3snix default; do
+    for p in $(kubectl -n "$ns" get pods -o name 2>/dev/null); do
+      kubectl -n "$ns" logs "$p" --all-containers --prefix >"$d/logs-$ns-${p#pod/}.txt" 2>&1
+    done
+  done
+}
+
+cleanup() {
+  local rc=$?
+  set +e
+  if [ "$rc" -ne 0 ]; then
+    echo "== bench failed (exit $rc). Reproduce locally: nix develop -c hack/test bench" >&2
+    [ -n "$ARTIFACTS" ] && collect_diagnostics
+  fi
+  if [ "$KEEP" != "1" ]; then
+    echo "== deleting k3d cluster $CLUSTER"
+    k3d cluster delete "$CLUSTER" >/dev/null 2>&1
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# --- build inputs ---------------------------------------------------------
+
+echo "== nix build .#image .#$closures_attr"
+image=$(nix build .#image --no-link --print-out-paths)
+closures=$(nix build ".#$closures_attr" --no-link --print-out-paths -L)
+manifests="$closures/manifests"
+summary="$closures/summary.json"
+nix key generate-secret --key-name k3snix-origin-1 >"$tmp/origin.key"
+
+transfer() { jq -r --arg s "$1" '.scenarios[$s].transferBytes' "$summary"; }
+total() { jq -r --arg l "$1" '.labels[$l].bytes' "$summary"; }
+paths_of() { jq -r --arg l "$1" '.labels[$l].pathCount' "$summary"; }
+root_of() { jq -r '.root' "$manifests/$1.json"; }
+
+# --- cluster ----------------------------------------------------------------
+
+k3d cluster get "$CLUSTER" >/dev/null 2>&1 && fail "cluster $CLUSTER already exists; delete it or set K3SNIX_BENCH_CLUSTER"
+echo "== k3d cluster create $CLUSTER (agents 2, /nix/store volume on all nodes)"
+k3d cluster create "$CLUSTER" --agents 2 --volume /nix/store:/nix/store@all \
+  "${k3d_args[@]}" --wait --timeout 300s >"$tmp/k3d-create.log" 2>&1 ||
+  { tail -n 30 "$tmp/k3d-create.log" >&2; fail "cannot create k3d cluster $CLUSTER"; }
+
+# Import the image archive itself rather than through the container
+# daemon: Podman would name a loaded image localhost/k3snix:dev, which the
+# manifests' k3snix:dev does not match.
+echo "== importing k3snix:dev"
+gzip -dc "$image" >"$tmp/k3snix-image.tar"
+k3d image import "$tmp/k3snix-image.tar" -c "$CLUSTER" >>"$tmp/k3d-create.log" 2>&1 ||
+  { tail -n 30 "$tmp/k3d-create.log" >&2; fail "k3d image import"; }
+
+for _ in $(seq 1 60); do
+  [ "$(kubectl get nodes --no-headers 2>/dev/null | awk '$2 ~ /^Ready/' | wc -l)" -eq 3 ] && break
+  sleep 2
+done
+kubectl -n kube-system rollout status deployment/coredns --timeout=180s
+
+# --- deploy -----------------------------------------------------------------
+
+echo "== deploying agents, origin, extender and the k3snix scheduler"
+kubectl apply -f deploy/00-namespace.yaml
+for cm in k3snix-catalog k3snix-origin-catalog k3snix-scheduler-catalog; do
+  kubectl -n k3snix create configmap "$cm" --from-file="$manifests/"
+done
+kubectl -n k3snix create secret generic k3snix-origin-key --from-file=secret-key="$tmp/origin.key"
+mkdir "$tmp/deploy"
+cp deploy/*.yaml "$tmp/deploy/"
+# The bench starts every node empty: no fixture seeding.
+sed -i '/-seed-by-node/d; /-seed-label/d' "$tmp/deploy/10-agent-daemonset.yaml"
+# The nodes pull the upstream scheduler matching the server version.
+k8s_version=$(kubectl version -o json | jq -r '.serverVersion.gitVersion' | sed 's/+.*//')
+sed -i "s#registry.k8s.io/kube-scheduler:v[0-9.]*#registry.k8s.io/kube-scheduler:$k8s_version#" "$tmp/deploy/31-scheduler.yaml"
+kubectl apply -f "$tmp/deploy/"
+kubectl -n k3snix rollout status daemonset/k3snix-agent --timeout=180s
+for d in k3snix-origin k3snix-extender k3snix-scheduler; do
+  kubectl -n k3snix rollout status "deployment/$d" --timeout=300s ||
+    { kubectl -n k3snix get pods -o wide; fail "deployment/$d did not become ready"; }
+done
+kubectl create configmap k3snix-bench-nginx --from-literal=nginx.conf='
+daemon off;
+pid /tmp/nginx.pid;
+error_log stderr;
+events {}
+http {
+  access_log off;
+  client_body_temp_path /tmp/client_body;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+  server {
+    listen 8080;
+    location / { return 200 "k3snix bench\n"; }
+  }
+}'
+
+# --- helpers ----------------------------------------------------------------
+
+agent_pod_on() { # agent_pod_on NODE
+  kubectl -n k3snix get pods -l app=k3snix-agent --field-selector "spec.nodeName=$1" \
+    -o jsonpath='{.items[0].metadata.name}'
+}
+probe() { # probe POD URL [BODY]
+  if [ -n "${3:-}" ]; then
+    kubectl -n k3snix exec "$1" -- /bin/k3snix-agent -probe-url="$2" -probe-body="$3"
+  else
+    kubectl -n k3snix exec "$1" -- /bin/k3snix-agent -probe-url="$2"
+  fi
+}
+
+# workload NAME LABEL KIND [AVOID_NODE] — a Deployment (nginx, redis) or a
+# one-shot Pod (curl) for LABEL's root, with the init-container fetch of
+# deploy/examples/hello-hoststore.yaml. AVOID_NODE keeps it off a node.
+workload() {
+  local name="$1" label="$2" kind="$3" avoid="${4:-}" root cmd probe_spec="" affinity=""
+  root=$(root_of "$label")
+  case "$kind" in
+    nginx)
+      cmd='["$(ROOT)/bin/nginx", "-c", "/etc/k3snix-bench/nginx.conf", "-p", "/tmp/", "-e", "stderr"]'
+      probe_spec='readinessProbe: {httpGet: {path: /, port: 8080}, periodSeconds: 1}'
+      ;;
+    redis)
+      cmd='["$(ROOT)/bin/redis-server", "--port", "6379", "--dir", "/tmp", "--save", "", "--appendonly", "no", "--protected-mode", "no"]'
+      probe_spec='readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 1}'
+      ;;
+    curl) cmd='["$(ROOT)/bin/curl", "--version"]' ;;
+    *) fail "workload kind $kind" ;;
+  esac
+  if [ -n "$avoid" ]; then
+    affinity="affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubernetes.io/hostname, operator: NotIn, values: [$avoid]}]}]}}}"
+  fi
+  local spec
+  spec=$(
+    cat <<EOF
+      schedulerName: k3snix
+      securityContext: {runAsUser: 1000, runAsGroup: 1000}
+      $affinity
+      initContainers:
+        - name: k3snix-fetch
+          image: k3snix:dev
+          imagePullPolicy: Never
+          command: ["/bin/k3snix-agent", "-probe-url=http://\$(HOST_IP):9860/v1/fetch", '-probe-body={"root":"\$(ROOT)","pod_uid":"\$(POD_UID)"}']
+          env:
+            - {name: HOST_IP, valueFrom: {fieldRef: {fieldPath: status.hostIP}}}
+            - {name: POD_UID, valueFrom: {fieldRef: {fieldPath: metadata.uid}}}
+            - {name: ROOT, valueFrom: {fieldRef: {fieldPath: "metadata.annotations['k3snix.io/root']"}}}
+      containers:
+        - name: app
+          image: k3snix:dev
+          imagePullPolicy: Never
+          command: $cmd
+          env:
+            - {name: ROOT, valueFrom: {fieldRef: {fieldPath: "metadata.annotations['k3snix.io/root']"}}}
+          $probe_spec
+          volumeMounts:
+            - {name: nix-store, mountPath: /nix/store, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+            - {name: nginx-conf, mountPath: /etc/k3snix-bench}
+      volumes:
+        - {name: nix-store, hostPath: {path: /var/lib/k3snix/store, type: Directory}}
+        - {name: tmp, emptyDir: {}}
+        - {name: nginx-conf, configMap: {name: k3snix-bench-nginx}}
+EOF
+  )
+  if [ "$kind" = curl ]; then
+    kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $name
+  labels: {app: $name}
+  annotations: {k3snix.io/root: $root}
+spec:
+  restartPolicy: Never
+$(sed 's/^    //' <<<"$spec")
+EOF
+  else
+    kubectl apply -f - <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $name
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: $name}}
+  template:
+    metadata:
+      labels: {app: $name}
+      annotations: {k3snix.io/root: $root}
+    spec:
+$spec
+EOF
+  fi
+}
+
+# newest_pod APP — the newest live pod of APP.
+newest_pod() {
+  kubectl get pods -l "app=$1" -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null)]
+    | sort_by(.metadata.creationTimestamp) | last | .metadata.name'
+}
+
+wait_deployment() { # wait_deployment NAME
+  kubectl rollout status "deployment/$1" --timeout=600s ||
+    { kubectl describe pods -l "app=$1" >&2; fail "deployment $1 did not become ready"; }
+}
+
+# fetch_of POD — the init container's /v1/fetch reply.
+fetch_of() { kubectl logs "$1" -c k3snix-fetch; }
+node_of() { kubectl get pod "$1" -o jsonpath='{.spec.nodeName}'; }
+
+# seconds_of POD — "fetch ready": the init container's run time and the time
+# from pod creation to Ready (null for pods that never report Ready).
+seconds_of() {
+  kubectl get pod "$1" -o json | jq -r '
+    def t: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+    (.status.initContainerStatuses[0].state.terminated // {}) as $i
+    | ([.status.conditions[]? | select(.type == "Ready" and .status == "True") | .lastTransitionTime] | first) as $r
+    | "\(if $i.finishedAt then ($i.finishedAt | t) - ($i.startedAt | t) else "null" end) \(if $r then ($r | t) - (.metadata.creationTimestamp | t) else "null" end)"'
+}
+
+# score_on POD NODE — the extender's score for NODE when it placed POD.
+score_on() {
+  kubectl -n k3snix logs deployment/k3snix-extender | grep -F "\"pod\":\"default/$1\"" | tail -n 1 |
+    sed 's/.*prioritize //' | jq -r --arg n "$2" '.nodes[] | select(.node == $n) | .score'
+}
+
+# check_fetch SCENARIO POD WANT_BYTES [SOURCE] — the pod's fetch moved
+# exactly WANT_BYTES, from SOURCE (origin|peer) when given; records metrics.
+# WANT_BYTES "predicted" accepts the agent's own missing-bytes answer.
+check_fetch() {
+  local sc="$1" pod="$2" want="$3" source="${4:-}" r fetched origin peer fsec rsec
+  r=$(fetch_of "$pod")
+  fetched=$(jq -r '.fetched_bytes' <<<"$r")
+  origin=$(jq -r '.origin_bytes' <<<"$r")
+  peer=$(jq -r '.peer_bytes' <<<"$r")
+  [ "$want" = predicted ] && want=$(jq -r '.predicted_bytes' <<<"$r")
+  [ "$fetched" = "$want" ] || fail "$sc: $pod fetched $fetched bytes, manifests say $want: $r"
+  [ "$(jq -r '.predicted_bytes' <<<"$r")" = "$want" ] || fail "$sc: predicted bytes differ from $want: $r"
+  case "$source" in
+    origin) [ "$origin" = "$want" ] && [ "$peer" = 0 ] || fail "$sc: want every byte from the origin: $r" ;;
+    peer) [ "$peer" = "$want" ] && [ "$origin" = 0 ] || fail "$sc: want every byte from a peer: $r" ;;
+  esac
+  record "${sc}_fetched_bytes" "$fetched" exact bytes
+  record "${sc}_origin_bytes" "$origin" exact bytes
+  record "${sc}_peer_bytes" "$peer" exact bytes
+  record "${sc}_local_hits" "$(jq -r '.local_hits' <<<"$r")" exact paths
+  read -r fsec rsec <<<"$(seconds_of "$pod")"
+  record "${sc}_fetch_seconds" "$fsec" time seconds
+  [ "$rsec" != null ] && record "${sc}_ready_seconds" "$rsec" time seconds
+  echo "  $sc: $pod on $(node_of "$pod") fetched $fetched bytes (origin $origin, peer $peer), fetch ${fsec}s$([ "$rsec" != null ] && echo ", ready ${rsec}s")"
+}
+
+# --- scenarios ----------------------------------------------------------------
+
+echo "== cold: nginx-old on an empty cluster"
+workload nginx nginx-old nginx
+wait_deployment nginx
+pod=$(newest_pod nginx)
+check_fetch cold "$pod" "$(total nginx-old)" origin
+out=$(kubectl exec "$pod" -c app -- "$(root_of nginx-old)/bin/nginx" -v 2>&1) || true
+echo "  $out"
+
+echo "== rebuild: nginx-prev, a glibc/openssl rebuild sharing no path with nginx-old"
+workload nginx nginx-prev nginx
+wait_deployment nginx
+pod=$(newest_pod nginx)
+check_fetch rebuild "$pod" "$(transfer nginx-rebuild)" origin
+warm=$(node_of "$pod")
+
+echo "== update: nginx-next, a point release; must bind to $warm, which holds nginx-prev"
+workload nginx nginx-next nginx
+wait_deployment nginx
+pod=$(newest_pod nginx)
+[ "$(node_of "$pod")" = "$warm" ] || fail "update: $pod bound to $(node_of "$pod"), want $warm (score $(score_on "$pod" "$warm"))"
+check_fetch update "$pod" "$(transfer nginx-update)" origin
+record update_warm_node_score "$(score_on "$pod" "$warm")" exact score
+kubectl exec "$pod" -c app -- "$(root_of nginx-next)/bin/nginx" -v 2>&1 | sed 's/^/  /' || true
+
+echo "== curl: shares glibc with nginx-next; must bind to $warm"
+workload curl curl-next curl
+kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/curl --timeout=300s ||
+  { kubectl describe pod curl >&2; fail "curl did not succeed"; }
+[ "$(node_of curl)" = "$warm" ] || fail "curl bound to $(node_of curl), want $warm (score $(score_on curl "$warm"))"
+check_fetch curl curl "$(transfer curl-after-nginx)" origin
+record curl_warm_node_score "$(score_on curl "$warm")" exact score
+kubectl logs curl -c app | sed -n '1s/^/  /p'
+
+echo "== redis: a Deployment with a readiness probe"
+workload redis redis-next redis
+wait_deployment redis
+pod=$(newest_pod redis)
+rnode=$(node_of "$pod")
+if [ "$rnode" = "$warm" ]; then
+  check_fetch redis "$pod" "$(transfer redis-after-nginx-curl)"
+else
+  # Placement here is a score of about 4 against the default plugins, so
+  # it is recorded rather than asserted; the fetch must still move exactly
+  # what that node lacked.
+  echo "  note: redis bound to $rnode, not $warm"
+  check_fetch redis_elsewhere "$pod" predicted
+fi
+record redis_on_warm_node "$([ "$rnode" = "$warm" ] && echo 1 || echo 0)" count nodes
+
+echo "== peer: nginx-next kept off $warm fetches every path from the peer"
+workload nginx-peer nginx-next nginx "$warm"
+wait_deployment nginx-peer
+pod=$(newest_pod nginx-peer)
+check_fetch peer "$pod" "$(total nginx-next)" peer
+
+echo "== dense: incompressible ladder through /v1/fetch"
+cold_node=$(kubectl get nodes -o name | sed 's#node/##' | grep -vx "$warm" | grep -vx "$(node_of "$pod")" | sed -n 1p)
+apod=$(agent_pod_on "$cold_node")
+r1=$(probe "$apod" http://127.0.0.1:9860/v1/fetch '{"label":"dense-v1"}')
+[ "$(jq -r '.fetched_bytes' <<<"$r1")" = "$(total dense-v1)" ] || fail "dense-v1: $r1"
+r2=$(probe "$apod" http://127.0.0.1:9860/v1/fetch '{"label":"dense-v2"}')
+[ "$(jq -r '.fetched_bytes' <<<"$r2")" = "$(transfer dense-update)" ] || fail "dense-v2: $r2, want $(transfer dense-update)"
+record dense_update_fetched_bytes "$(jq -r '.fetched_bytes' <<<"$r2")" exact bytes
+record dense_gzip_ratio_x10000 "$(jq -r '.gzip["dense-payload-256"].ratio * 10000 | round' "$summary")" exact ratio
+echo "  dense-v2 on $cold_node fetched $(jq -r '.fetched_bytes' <<<"$r2") bytes of $(total dense-v2)"
+
+if [ "$SET" = large ]; then
+  echo "== large: python3 with numpy, cold"
+  t0=$(date +%s.%N)
+  r=$(probe "$apod" http://127.0.0.1:9860/v1/fetch '{"label":"py-numpy"}')
+  t1=$(date +%s.%N)
+  [ "$(jq -r '.fetched_bytes' <<<"$r")" = "$(total py-numpy)" ] || fail "py-numpy: $r"
+  record large_fetched_bytes "$(jq -r '.fetched_bytes' <<<"$r")" exact bytes
+  record large_fetch_seconds "$(python3 -c "print(round($t1 - $t0, 3))")" time seconds
+  echo "  py-numpy: $(total py-numpy) bytes in $(python3 -c "print(round($t1 - $t0, 1))")s"
+fi
+
+# --- totals and resources ------------------------------------------------------
+
+echo "== totals and resources"
+for p in $(kubectl -n k3snix get pods -l app=k3snix-agent -o name); do
+  probe "${p#pod/}" http://127.0.0.1:9860/metrics >"$tmp/agent-metrics-${p#pod/}.txt"
+done
+sum_metric() { awk -v m="$1" '$1 == m { v += $2 } END { print v + 0 }' "$tmp"/agent-metrics-*.txt; }
+max_metric() { awk -v m="$1" '$1 == m && $2 + 0 > v + 0 { v = $2 } END { print v + 0 }' "$tmp"/agent-metrics-*.txt; }
+record total_origin_bytes "$(sum_metric k3snix_origin_bytes)" exact bytes
+record total_peer_bytes "$(sum_metric k3snix_fetch_peer_bytes)" exact bytes
+record total_verify_failures "$(sum_metric k3snix_fetch_verify_failures)" exact count
+record agent_resident_bytes_max "$(max_metric k3snix_process_resident_bytes)" resource bytes
+record agent_heap_inuse_bytes_max "$(max_metric k3snix_go_heap_inuse_bytes)" resource bytes
+record agent_goroutines_max "$(max_metric k3snix_go_goroutines)" count goroutines
+record agent_open_fds_max "$(max_metric k3snix_process_open_fds)" count fds
+[ "$(sum_metric k3snix_fetch_verify_failures)" = 0 ] || fail "an agent rejected a NAR"
+record suite_seconds "$(($(date +%s) - start_ts))" time seconds
+
+if [ -n "$ARTIFACTS" ]; then
+  mkdir -p "$ARTIFACTS"
+  python3 -I hack/metrics-json.py --suite bench --note "set=$SET" \
+    --note "runtime=$(docker version --format '{{.Server.Version}}' 2>/dev/null)" \
+    "$tmp/metrics.tsv" "$ARTIFACTS/metrics-bench.json"
+fi
+echo "== bench passed (set $SET)"
