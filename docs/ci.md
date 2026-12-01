@@ -16,6 +16,7 @@ the command the log prints.
 | Scripts | `hack/test scripts` | shell syntax, the metrics comparison's tests, actionlint | Python 3.11+ | every PR and push (`ci.yml`) |
 | Flake | `nix flake check` | Go tests in the sandbox, package, closures, comparison | Nix | every PR and push (`ci.yml`) |
 | k3d smoke | `hack/test k3d` | three K3s nodes in Docker: missing bytes, peer NARs, origin, delta fetch, placement, extender fallback, host-store pods, GC | Docker | when its paths change, nightly (`e2e.yml`) |
+| Bench workloads | `hack/test bench` | real nginx, curl and redis from pinned nixpkgs plus an incompressible ladder on k3d: mass rebuild, point release, sharing, peers, readiness ([workloads.md](./workloads.md)) | Docker or rootless Podman | when its paths change, nightly (`e2e.yml`) |
 | NixOS VMs | `hack/test vm [NAME]` | real K3s nodes with a real Nix store and GC, containerd and Docker | `/dev/kvm` | when their paths change, nightly (`e2e.yml`) |
 
 `hack/test vm --list` prints the VM tests the flake defines (`.#tests`); the
@@ -29,6 +30,9 @@ leaves its logs and a cached result never skips a run.
 
 - **k3d** runs when `cmd/`, `internal/`, `go.mod`, the deploy manifests,
   closures, `testdata/`, the flake, or the harness scripts change.
+- **bench** runs when the agent, extender, deploy manifests, bench
+  workloads (`nix/workloads-bench.nix`, `nix/closures-bench.*`), `hack/bench`
+  or the flake change.
 - **VM** runs when the agent, extender, store, closure or NAR code, `nix/`,
   `deploy/nix-node/`, or the flake change.
 - Docs-only changes run neither.

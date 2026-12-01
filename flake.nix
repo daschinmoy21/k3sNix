@@ -4,6 +4,11 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     nix-snapshotter.url = "github:pdtpartners/nix-snapshotter";
+    # Three nixos-26.05 commits a week apart, for the production-like bench
+    # workloads (nix/workloads-bench.nix). Only the bench packages use them.
+    nixpkgs-bench-old.url = "github:NixOS/nixpkgs/ac9f11f49cec3a6e035ce1bb25da2250a9995b78";
+    nixpkgs-bench-prev.url = "github:NixOS/nixpkgs/27fe68d2add1f660c1b5c41b57eda5390ceba5a4";
+    nixpkgs-bench-next.url = "github:NixOS/nixpkgs/e7f6af21a896e26acd76b5f7325882c0696709e5";
   };
 
   outputs =
@@ -11,6 +16,9 @@
       self,
       nixpkgs,
       nix-snapshotter,
+      nixpkgs-bench-old,
+      nixpkgs-bench-prev,
+      nixpkgs-bench-next,
     }:
     let
       system = "x86_64-linux";
@@ -83,6 +91,24 @@
         images = ociImages;
       };
 
+      # Production-like workloads for hack/bench. Not in checks: they pull
+      # a few hundred MiB from cache.nixos.org.
+      benchWorkloads = import ./nix/workloads-bench.nix {
+        inherit pkgs;
+        old = nixpkgs-bench-old.legacyPackages.${system};
+        prev = nixpkgs-bench-prev.legacyPackages.${system};
+        next = nixpkgs-bench-next.legacyPackages.${system};
+      };
+      closuresBench = import ./nix/closures-bench.nix {
+        inherit pkgs;
+        workloads = benchWorkloads.bench;
+      };
+      closuresBenchLarge = import ./nix/closures-bench.nix {
+        inherit pkgs;
+        workloads = benchWorkloads.large;
+        name = "closure-manifests-bench-large";
+      };
+
       goTests = pkgs.runCommand "k3snix-go-test" {
         nativeBuildInputs = [ pkgs.go ];
         inherit src;
@@ -108,6 +134,8 @@
           closures
           comparison
           ;
+        closures-bench = closuresBench;
+        closures-bench-large = closuresBenchLarge;
         # Upstream static binary: mount this file alone into Alpine dind nodes.
         # Keep in step with pkgs.k3s; the live script verifies the versions.
         k3s-static = pkgs.fetchurl {
