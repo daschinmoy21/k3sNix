@@ -2,4 +2,4 @@
 /result-*
 /.direnv
 __pycache__/
-/.e2e
+/e2e-out

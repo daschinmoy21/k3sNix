@@ -134,26 +134,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      K3SNIX_E2E_ARTIFACTS: ${{ github.workspace }}/.e2e
+      K3SNIX_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-out
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       - name: k3d smoke (reproduce with nix develop -c hack/test k3d)
         run: nix develop -c hack/test k3d
       - name: metrics summary
-        if: always() && hashFiles('.e2e/metrics-*.json') != ''
-        run: python3 -I hack/compare-runs.py --head .e2e >>"$GITHUB_STEP_SUMMARY"
+        if: always() && hashFiles('e2e-out/metrics-*.json') != ''
+        run: python3 -I hack/compare-runs.py --head e2e-out >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: success()
         with:
           name: e2e-metrics-k3d
-          path: .e2e/metrics-*.json
+          path: e2e-out/metrics-*.json
           retention-days: 90
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: e2e-diagnostics-k3d
-          path: .e2e/diagnostics
+          path: e2e-out/diagnostics
           retention-days: 14
 
   vm:
@@ -162,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
-      K3SNIX_E2E_ARTIFACTS: ${{ github.workspace }}/.e2e
+      K3SNIX_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-out
     steps:
       - uses: actions/checkout@v5
       # install-nix-action makes /dev/kvm usable by the runner user; the
@@ -196,16 +196,16 @@ jobs:
         if: steps.list.outputs.tests != ''
         run: hack/test vm
       - uses: actions/upload-artifact@v4
-        if: success() && hashFiles('.e2e/**/metrics-*.json') != ''
+        if: success() && hashFiles('e2e-out/**/metrics-*.json') != ''
         with:
           name: e2e-metrics-vm
-          path: .e2e/**/metrics-*.json
+          path: e2e-out/**/metrics-*.json
           retention-days: 90
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: e2e-diagnostics-vm
-          path: .e2e
+          path: e2e-out
           retention-days: 14
 
   # PR only: compare this run's metrics with the latest main run that has
