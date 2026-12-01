@@ -616,6 +616,18 @@ kubectl -n k3snix scale deployment/k3snix-extender --replicas=1
 
 echo "== host-store pods: placed by k3snix, fetched by an init container, run read-only"
 kubectl -n k3snix rollout status deployment/k3snix-extender --timeout=120s
+# A Ready pod is not yet a reachable Service: until kube-proxy has the new
+# endpoint the scheduler's extender call fails, it skips the extender
+# (ignorable), and placement falls back to default scoring.
+ext_ok=0
+for _ in $(seq 1 60); do
+  if probe "$warm_pod" http://k3snix-extender.k3snix.svc.cluster.local:9870/metrics >/dev/null 2>&1; then
+    ext_ok=1
+    break
+  fi
+  sleep 1
+done
+[ "$ext_ok" = 1 ] || fail "the extender Service never answered after scaling back up"
 
 # hoststore_pod NAME LABEL ARGV-JSON — the example workload for LABEL's root.
 hoststore_pod() {

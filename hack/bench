@@ -168,6 +168,19 @@ for d in k3snix-origin k3snix-extender k3snix-scheduler; do
   kubectl -n k3snix rollout status "deployment/$d" --timeout=300s ||
     { kubectl -n k3snix get pods -o wide; fail "deployment/$d did not become ready"; }
 done
+# The scheduler reaches the extender through its Service; wait until it
+# answers there, or the first placements fall back to default scoring.
+ext_ok=0
+for _ in $(seq 1 60); do
+  apod=$(kubectl -n k3snix get pods -l app=k3snix-agent -o jsonpath='{.items[0].metadata.name}')
+  if kubectl -n k3snix exec "$apod" -- /bin/k3snix-agent \
+    -probe-url=http://k3snix-extender.k3snix.svc.cluster.local:9870/metrics >/dev/null 2>&1; then
+    ext_ok=1
+    break
+  fi
+  sleep 1
+done
+[ "$ext_ok" = 1 ] || fail "the extender Service never answered"
 kubectl create configmap k3snix-bench-nginx --from-literal=nginx.conf='
 daemon off;
 pid /tmp/nginx.pid;
