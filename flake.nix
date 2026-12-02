@@ -149,8 +149,17 @@
         nix-snapshotter = nix-snapshotter.packages.${system}.nix-snapshotter;
       };
 
-      # The OCI images by granularity and label, e.g. .#ociImages.fine.share-a
-      legacyPackages.${system}.ociImages = ociImages;
+      legacyPackages.${system} = {
+        # The OCI images by granularity and label, e.g. .#ociImages.fine.share-a
+        inherit ociImages;
+
+        # NixOS VM tests. They need KVM, so they stay out of
+        # `nix flake check` and CI: nix build .#tests.node-eviction -L
+        tests.node-eviction = import ./nix/tests/node-eviction.nix {
+          inherit pkgs;
+          nodeModule = self.nixosModules.node;
+        };
+      };
 
       apps.${system} = {
         agent = {
@@ -189,6 +198,10 @@
         '';
       };
 
+      # The node configuration every benchmark cluster shares, one variant
+      # per arm and runtime (nix/node.nix, docs/evaluation.md).
+      nixosModules.node = ./nix/node.nix;
+
       nixosModules.k3s-with-snapshotter =
         { lib, ... }:
         {
@@ -210,6 +223,10 @@
         k3snix = k3snix;
         closures = closures;
         comparison = comparison;
+        nodeVariants = import ./nix/node-variants.nix {
+          inherit pkgs nixpkgs;
+          nodeModule = self.nixosModules.node;
+        };
       };
     };
 }
