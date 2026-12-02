@@ -59,6 +59,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # As in deploy/10-agent-daemonset.yaml: with no CPU limit Go runs
+            # one scheduler thread, each with its own allocation cache, per
+            # node core. The agent waits on the network, the disk and nix
+            # copy, so two are enough.
+            - name: GOMAXPROCS
+              value: "2"
           ports:
             - containerPort: 9860
               hostPort: 9860
