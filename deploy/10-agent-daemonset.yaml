@@ -49,6 +49,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # With no CPU limit Go runs one scheduler thread per node core,
+            # each with its own allocation cache. The agent waits on the
+            # network and disk, so two are enough, and RSS drops by ~4-5 MB
+            # on a 16-core node.
+            - name: GOMAXPROCS
+              value: "2"
           ports:
             - containerPort: 9860
               hostPort: 9860

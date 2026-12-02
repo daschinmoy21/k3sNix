@@ -203,3 +203,73 @@ func TestReadOnlyLockNamedPathIsAPath(t *testing.T) {
 		t.Fatalf("LookupHash = %q, want %q", got, want)
 	}
 }
+
+func TestUnchangedStoreIsNotRescanned(t *testing.T) {
+	dir := t.TempDir()
+	seed(t, dir, []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a"})
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	s := New(dir)
+	s.TTL = 0
+	if got := s.Count(); got != 1 {
+		t.Fatalf("count = %d, want 1", got)
+	}
+
+	// An entry whose arrival left the directory's mtime as it was is not
+	// seen: the listing was skipped, not repeated.
+	seed(t, dir, []string{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b"})
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Count(); got != 1 {
+		t.Fatalf("count = %d, want 1: an unchanged mtime must skip the rescan", got)
+	}
+
+	// Any real change moves the mtime, and the next lookup rescans.
+	seed(t, dir, []string{"cccccccccccccccccccccccccccccccc-c"})
+	if got := s.Count(); got != 3 {
+		t.Fatalf("count = %d, want 3 after the mtime changed", got)
+	}
+}
+
+func TestFreshMtimeIsNotTrusted(t *testing.T) {
+	// A listing taken within a second of the last change may have raced
+	// it, so an equal mtime must not skip the next scan.
+	dir := t.TempDir()
+	seed(t, dir, []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a"})
+	now := time.Now()
+	if err := os.Chtimes(dir, now, now); err != nil {
+		t.Fatal(err)
+	}
+	s := New(dir)
+	s.TTL = 0
+	s.Count()
+	seed(t, dir, []string{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b"})
+	if err := os.Chtimes(dir, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Count(); got != 2 {
+		t.Fatalf("count = %d, want 2: a fresh mtime must not skip the rescan", got)
+	}
+}
+
+func TestSharedHashKeepsTheStorePath(t *testing.T) {
+	// A leftover such as "<path>.chroot" shares its path's hash. The store
+	// path itself, the shorter name, must win whatever order the names are
+	// listed in.
+	dir := t.TempDir()
+	seed(t, dir, []string{
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.chroot",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a",
+	})
+	s := New(dir)
+	s.TTL = 0
+	if m := s.Missing(testClosure()); m.HavePaths != 1 || m.MissingBytes != 60 {
+		t.Fatalf("have %d paths, missing %d bytes; want a present, 60 bytes missing", m.HavePaths, m.MissingBytes)
+	}
+	if got, want := s.LookupHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), filepath.Join(dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a"); got != want {
+		t.Fatalf("LookupHash = %q, want %q", got, want)
+	}
+}
