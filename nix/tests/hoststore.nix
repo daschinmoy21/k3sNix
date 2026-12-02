@@ -52,37 +52,40 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-    node = {
-      imports = [ nodeModule ];
-      k3snix.node = {
-        enable = true;
-        arm = "k3snix";
-        inherit runtime;
-        role = "server";
-        tokenFile = pkgs.writeText "k3s-token" "k3snix-test-token";
-        privateInterface = "eth1";
+    node =
+      { config, ... }:
+      {
+        imports = [ nodeModule ];
+        k3snix.node = {
+          enable = true;
+          arm = "k3snix";
+          inherit runtime;
+          role = "server";
+          tokenFile = pkgs.writeText "k3s-token" "k3snix-test-token";
+          privateInterface = "eth1";
+          nodeIP = config.networking.primaryIPAddress;
+        };
+        # No cluster DNS or add-ons: the pods reach the agent on the node IP
+        # and the agent reaches the origin by address.
+        services.k3s.extraFlags = [
+          "--disable coredns,local-storage,metrics-server"
+          "--pause-image test.local/pause:local"
+        ];
+        virtualisation.useNixStoreImage = true;
+        virtualisation.writableStore = true;
+        virtualisation.diskSize = 8192;
+        virtualisation.memorySize = 3072;
+        virtualisation.cores = 2;
+        environment.systemPackages = [
+          pkgs.jq
+          pkgs.gzip
+        ];
+        environment.etc."k3snix-image.tar.gz".source = imageNix;
+        environment.etc."pause-image.tar.gz".source = pauseImage;
+        environment.etc."k3snix-agent.yaml".source = ../../deploy/nix-node/10-agent-daemonset.yaml;
+        environment.etc."k3snix-namespace.yaml".source = ../../deploy/00-namespace.yaml;
+        environment.etc."k3snix-pod.yaml".source = ../../deploy/examples/hello-hoststore.yaml;
       };
-      # No cluster DNS or add-ons: the pods reach the agent on the node IP
-      # and the agent reaches the origin by address.
-      services.k3s.extraFlags = [
-        "--disable coredns,local-storage,metrics-server"
-        "--pause-image test.local/pause:local"
-      ];
-      virtualisation.useNixStoreImage = true;
-      virtualisation.writableStore = true;
-      virtualisation.diskSize = 8192;
-      virtualisation.memorySize = 3072;
-      virtualisation.cores = 2;
-      environment.systemPackages = [
-        pkgs.jq
-        pkgs.gzip
-      ];
-      environment.etc."k3snix-image.tar.gz".source = imageNix;
-      environment.etc."pause-image.tar.gz".source = pauseImage;
-      environment.etc."k3snix-agent.yaml".source = ../../deploy/nix-node/10-agent-daemonset.yaml;
-      environment.etc."k3snix-namespace.yaml".source = ../../deploy/00-namespace.yaml;
-      environment.etc."k3snix-pod.yaml".source = ../../deploy/examples/hello-hoststore.yaml;
-    };
   };
 
   testScript = ''
