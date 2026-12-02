@@ -254,3 +254,22 @@ func TestFreshMtimeIsNotTrusted(t *testing.T) {
 		t.Fatalf("count = %d, want 2: a fresh mtime must not skip the rescan", got)
 	}
 }
+
+func TestSharedHashKeepsTheStorePath(t *testing.T) {
+	// A leftover such as "<path>.chroot" shares its path's hash. The store
+	// path itself, the shorter name, must win whatever order the names are
+	// listed in.
+	dir := t.TempDir()
+	seed(t, dir, []string{
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.chroot",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a",
+	})
+	s := New(dir)
+	s.TTL = 0
+	if m := s.Missing(testClosure()); m.HavePaths != 1 || m.MissingBytes != 60 {
+		t.Fatalf("have %d paths, missing %d bytes; want a present, 60 bytes missing", m.HavePaths, m.MissingBytes)
+	}
+	if got, want := s.LookupHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), filepath.Join(dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a"); got != want {
+		t.Fatalf("LookupHash = %q, want %q", got, want)
+	}
+}

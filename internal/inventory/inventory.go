@@ -22,7 +22,7 @@ type Store struct {
 	TTL time.Duration
 
 	// refreshMu serializes scans. Without it two overlapping Refreshes
-	// publish in lock-acquisition order, so an older ReadDir can finish
+	// publish in lock-acquisition order, so an older listing can finish
 	// last and overwrite a newer listing.
 	refreshMu sync.Mutex
 
