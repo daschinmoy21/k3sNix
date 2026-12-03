@@ -679,11 +679,16 @@ func (s *Server) references(path string) []string {
 		for _, ref := range p.References {
 			refs = append(refs, filepath.Base(ref))
 		}
-	} else if out, err := exec.Command("nix-store", "-q", "--references", path).Output(); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if line = strings.TrimSpace(line); line != "" {
-				refs = append(refs, filepath.Base(line))
-			}
+	} else {
+		// Ask under the name the host's Nix knows: the agent may see the
+		// store elsewhere (-nix-store-dir).
+		out, err := exec.Command("nix-store", "-q", "--references",
+			filepath.Join(s.nixStoreDir(), filepath.Base(path))).Output()
+		if err != nil {
+			s.logError("references", path, cmdError("nix-store -q --references", err))
+		}
+		for _, line := range strings.Fields(string(out)) {
+			refs = append(refs, filepath.Base(line))
 		}
 	}
 	sort.Strings(refs)

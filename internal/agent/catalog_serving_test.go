@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -407,5 +408,29 @@ func TestNixStoreDirNamesHostPaths(t *testing.T) {
 	}
 	if target, err := os.Readlink(filepath.Join(s.RootsDir, uid)); err != nil || target != "/nix/store/"+catName {
 		t.Fatalf("GC root -> %q (%v), want /nix/store/%s", target, err, catName)
+	}
+}
+
+func TestReferencesAskUnderTheHostStoreName(t *testing.T) {
+	// A real store path with references: the one nix-store comes from.
+	bin, err := exec.LookPath("nix-store")
+	if err != nil {
+		t.Skip("nix-store not on PATH")
+	}
+	if bin, err = filepath.EvalSymlinks(bin); err != nil || !strings.HasPrefix(bin, "/nix/store/") {
+		t.Skipf("nix-store at %q is not in /nix/store", bin)
+	}
+	name := strings.SplitN(strings.TrimPrefix(bin, "/nix/store/"), "/", 2)[0]
+	if exec.Command("nix-store", "-q", "--references", "/nix/store/"+name).Run() != nil {
+		t.Skip("no Nix database to ask, e.g. in the build sandbox")
+	}
+
+	// The agent sees the store elsewhere, as on a Nix node (/host/nix/store).
+	dir := t.TempDir()
+	mustDir(t, filepath.Join(dir, name))
+	s := newServer(t, dir)
+	s.NixStoreDir = "/nix/store"
+	if refs := s.references(filepath.Join(dir, name)); len(refs) == 0 {
+		t.Fatalf("no references for %s: asked under the agent's path, not /nix/store", name)
 	}
 }
