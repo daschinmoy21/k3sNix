@@ -14,8 +14,10 @@
 #   - a default-hoststore pod on a cold worker fetches hello from the warm
 #     peer, not the origin
 #   - hello and coreutils run under both arms from a read-only store
-#   - deleting the hello pods drops their roots, and nix-collect-garbage then
-#     removes hello while the coreutils pods keep running
+#   - every pod holds a root, the hello pods' roots keep hello through
+#     nix-collect-garbage, and deleting those pods lets it collect hello.
+#     Only hello tests the roots: every node's system closure roots
+#     coreutils anyway
 #
 #   nix build .#tests.cluster-containerd -L
 #   nix build .#tests.cluster-docker -L
@@ -300,6 +302,10 @@ pkgs.testers.runNixOSTest {
     with subtest("deleted pods drop their roots, and GC then removes hello"):
         hello_nodes = {pod_node("hello-k3snix"), cold}
         tools_nodes = [pod_node("tools-k3snix"), cold]
+        # One root per host-store pod, on whichever worker it runs.
+        placed = [pod_node(p) for p in ["hello-k3snix", "hello-default", "tools-k3snix", "tools-default"]]
+        for w in workers:
+            assert metric(w, "k3snix_gc_roots") == placed.count(w), (w, placed)
         for w in hello_nodes:
             workers[w].succeed(f"nix-collect-garbage && nix-store --verify-path {hello_root}")
         kubectl("delete pod hello-k3snix hello-default --wait=true")
@@ -310,7 +316,5 @@ pkgs.testers.runNixOSTest {
         for w in workers.values():
             w.succeed("nix-collect-garbage")
             w.fail(f"test -e {hello_root}")
-        for p in ["tools-k3snix", "tools-default"]:
-            kubectl(f"exec {p} -c app -- {tools_root}/bin/true")
   '';
 }
