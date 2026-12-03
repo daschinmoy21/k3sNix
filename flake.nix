@@ -154,8 +154,14 @@
 
         # NixOS VM tests. They need KVM, so they stay out of
         # `nix flake check` and CI: nix build .#tests.agent-nix -L
-        tests.agent-nix = import ./nix/tests/agent-nix.nix {
-          inherit pkgs k3snix imageNix closures;
+        tests = {
+          agent-nix = import ./nix/tests/agent-nix.nix {
+            inherit pkgs k3snix imageNix closures;
+          };
+          node-eviction = import ./nix/tests/node-eviction.nix {
+            inherit pkgs;
+            nodeModule = self.nixosModules.node;
+          };
         };
       };
 

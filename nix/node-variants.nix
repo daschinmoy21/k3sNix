@@ -50,6 +50,7 @@ let
             enable = true;
             inherit (v) arm runtime role;
             privateInterface = "eth1";
+            nodeIP = "10.0.0.11";
             tokenFile = "/run/keys/k3s-token";
             registry = "10.0.0.10:5000";
             serverAddr = lib.optionalString (v.role == "agent") "https://10.0.0.10:6443";
@@ -78,6 +79,7 @@ let
         (expect (lib.hasInfix "k3snix.io/arm=${v.arm}" exec) "arm label missing")
         (expect (lib.hasInfix "k3snix.io/runtime=${v.runtime}" exec) "runtime label missing")
         (expect (lib.hasInfix "--flannel-iface=eth1" exec) "flannel is not on the private interface")
+        (expect (lib.hasInfix "--node-ip=10.0.0.11" exec) "node IP is not the private address")
         (expect (
           c.virtualisation.docker.enable == (v.runtime == "docker")
         ) "docker enabled on the wrong runtime")
