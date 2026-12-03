@@ -158,6 +158,10 @@
           agent-nix = import ./nix/tests/agent-nix.nix {
             inherit pkgs k3snix imageNix closures;
           };
+          node-eviction = import ./nix/tests/node-eviction.nix {
+            inherit pkgs;
+            nodeModule = self.nixosModules.node;
+          };
         }
         # Host-store pods on each runtime (#53): nix build .#tests.hoststore-docker -L
         // pkgs.lib.genAttrs' [ "containerd" "docker" ] (runtime: {

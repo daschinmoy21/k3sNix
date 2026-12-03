@@ -89,9 +89,14 @@ in
     };
 
     nodeIP = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Private address the node advertises; null lets K3s pick it from the interface.";
+      type = lib.types.str;
+      example = "10.0.0.11";
+      description = ''
+        The node's address on privateInterface. Required: left unset, K3s
+        advertises the address of the default-route interface, which is the
+        public one on a cloud VM, while flannel and the firewall use the
+        private one.
+      '';
     };
 
     registry = lib.mkOption {
@@ -136,11 +141,20 @@ in
       ]
       ++ lib.optional (cfg.runtime == "docker") "--docker";
       # Nothing is evicted during a run: the harness resets the stores and
-      # image caches between runs (#60), so the kubelet's image GC must not
-      # remove baseline images mid-run while nix keeps every store path.
+      # image caches between runs (#60), so the kubelet must not remove
+      # baseline images mid-run while nix keeps every store path. Image GC
+      # runs at the high threshold, and the eviction manager also deletes
+      # images when a disk signal fires. K3s's own defaults
+      # (00-k3s-defaults.conf) set exactly these two signals to 5%; this file
+      # is layered after them, and the kubelet ignores a "0%" threshold, so
+      # no disk signal is left. Benchmark nodes need the disk headroom.
       extraKubeletConfig = {
         imageGCHighThresholdPercent = 100;
         imageGCLowThresholdPercent = 99;
+        evictionHard = {
+          "imagefs.available" = "0%";
+          "nodefs.available" = "0%";
+        };
       };
     };
 
@@ -149,7 +163,15 @@ in
       # NixOS defaults to journald, which leaves cri-dockerd no log file to
       # link under /var/log/pods, so kubectl logs fails.
       logDriver = "json-file";
-      daemon.settings.insecure-registries = lib.optional (cfg.registry != null) cfg.registry;
+      daemon.settings = {
+        insecure-registries = lib.optional (cfg.registry != null) cfg.registry;
+        # The kubelet cannot rotate docker's logs, and json-file keeps them
+        # all by default.
+        log-opts = {
+          max-size = "10m";
+          max-file = "3";
+        };
+      };
     };
 
     environment.etc."rancher/k3s/registries.yaml" =
