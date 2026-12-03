@@ -190,7 +190,15 @@
             inherit pkgs;
             nodeModule = self.nixosModules.node;
           };
-        };
+        }
+        # Host-store pods on each runtime (#53): nix build .#tests.hoststore-docker -L
+        // pkgs.lib.genAttrs' [ "containerd" "docker" ] (runtime: {
+          name = "hoststore-${runtime}";
+          value = import ./nix/tests/hoststore.nix {
+            inherit pkgs k3snix imageNix closures runtime;
+            nodeModule = self.nixosModules.node;
+          };
+        });
       };
 
       apps.${system} = {
