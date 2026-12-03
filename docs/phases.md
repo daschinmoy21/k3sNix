@@ -68,12 +68,14 @@ Box 3, cache-aware scheduling. Build items:
 
 A node scores `round(10 × (1 − missing ÷ max(closure, scale)) × load factor)`.
 For a closure of at least `-scale-bytes` (256 MiB by default) the base is the
-held share, so a node missing a 2.4% upgrade delta still scores 10. A smaller
-closure costs little to fetch anywhere, so every node scores near 10 and the
-spreading plugins decide. The load factor follows LRScheduler's dynamic
+held share, so a node missing a 2.4% upgrade delta still scores 10. Below it
+a node loses only the bytes it misses against the scale: a cold node missing
+5 MiB scores 10, one missing 200 MiB scores 2, and a small closure leaves the
+spreading plugins to decide. The load factor follows LRScheduler's dynamic
 weight: it is `-loaded-factor` (0.25) when the node's CPU use is at least
 `-high-cpu` (0.6) or the spread of CPU use across the candidates is at least
-`-high-spread` (0.16), and 1 otherwise. Agents sample CPU and memory use from
+`-high-spread` (0.16), and 1 otherwise. Only CPU use sets the factor;
+memory use is reported and traced but not scored. Agents sample CPU and memory use from
 `/proc` and report them in `missing_bytes` replies; a node that reports none
 counts as unloaded. The scale and factor are starting points, to be tuned
 from the Week 5 runs.

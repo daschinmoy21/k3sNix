@@ -16,7 +16,7 @@ func main() {
 		catalog  = flag.String("catalog", "", "directory of closure JSON files")
 		agentURL = flag.String("agent-url", "http://{ip}:9860", "node agent base URL; {ip} is the node's InternalIP, {node} its name")
 		timeout  = flag.Duration("agent-timeout", 500*time.Millisecond, "bound on one agent missing_bytes call; a slower node scores 0")
-		scale    = flag.Uint64("scale-bytes", extender.DefaultScaleBytes, "closure size at which the score is the held share; smaller closures score near 10 everywhere (0: held share only)")
+		scale    = flag.Uint64("scale-bytes", extender.DefaultScaleBytes, "score is 10 × (1 − missing ÷ max(closure size, scale-bytes)), times -loaded-factor on a loaded node; 0 scores the held share")
 		highCPU  = flag.Float64("high-cpu", extender.DefaultHighCPU, "CPU use at which a node's score is scaled by -loaded-factor (LRScheduler h_CPU)")
 		highStd  = flag.Float64("high-spread", extender.DefaultHighSpread, "std dev of CPU use across nodes at which every score is scaled by -loaded-factor (LRScheduler h_STD)")
 		loaded   = flag.Float64("loaded-factor", extender.DefaultLoadedFactor, "score multiplier for a loaded node or an unbalanced cluster")
@@ -24,6 +24,13 @@ func main() {
 	flag.Parse()
 	if *catalog == "" {
 		log.Fatal("-catalog is required")
+	}
+	// Written so NaN fails too. A threshold of 0 would mark every node loaded.
+	if !(*loaded >= 0 && *loaded <= 1) {
+		log.Fatalf("-loaded-factor %v: want a value in [0, 1]", *loaded)
+	}
+	if !(*highCPU > 0 && *highCPU <= 1) || !(*highStd > 0 && *highStd <= 1) {
+		log.Fatalf("-high-cpu %v, -high-spread %v: want values in (0, 1]", *highCPU, *highStd)
 	}
 	cat, err := closure.LoadCatalog(*catalog)
 	if err != nil {

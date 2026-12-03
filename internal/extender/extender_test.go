@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -268,6 +269,10 @@ func TestScore(t *testing.T) {
 		{0, 1000, 0, 0.25, 3},
 		{0, 0, 0, 1, 0},
 		{5, 1, 0, 1, 0},
+		// A factor outside [0, 1] stays in the API range.
+		{0, 1000, 0, 1.5, 10},
+		{0, 1000, 0, -1, 0},
+		{0, 1000, 0, math.NaN(), 0},
 	} {
 		if got := Score(tc.missing, tc.total, tc.scale, tc.factor); got != tc.want {
 			t.Errorf("Score(%d, %d, %d, %v) = %d, want %d", tc.missing, tc.total, tc.scale, tc.factor, got, tc.want)
@@ -314,14 +319,15 @@ func TestLoadedWarmNodeLosesOnSmallClosure(t *testing.T) {
 // A large closure still wins on a moderately loaded node.
 func TestLargeClosureWinsOnModeratelyLoadedNode(t *testing.T) {
 	cat := catalogDir(t)
-	warm := startLoadedAgent(t, cat, &agent.NodeLoad{CPU: 0.5}, fixturePaths()...)
-	cold := startLoadedAgent(t, cat, &agent.NodeLoad{CPU: 0.45})
+	// The warm node is past HighCPU and so scaled down; the cold node idles.
+	warm := startLoadedAgent(t, cat, &agent.NodeLoad{CPU: 0.7}, fixturePaths()...)
+	cold := startLoadedAgent(t, cat, &agent.NodeLoad{CPU: 0.1})
 	s, _ := newExtender(t, cat)
 	s.ScaleBytes = 1000 // the closure is as large as the scale
 	names := []string{warm, cold}
 	got := prioritize(t, s, Args{Pod: podJSON(map[string]string{RootAnnotation: root}), NodeNames: &names})
-	if got[warm] != 10 || got[cold] != 0 {
-		t.Fatalf("scores %v, want the warm node 10 and the cold node 0", got)
+	if got[warm] != 3 || got[cold] != 0 {
+		t.Fatalf("scores %v, want the loaded warm node 3 (10 x 0.25) and the cold node 0", got)
 	}
 }
 

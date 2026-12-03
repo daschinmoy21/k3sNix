@@ -51,7 +51,7 @@ func TestReadCPUAndMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	// guest is inside user, so it is not added again; idle and iowait are not busy.
-	if got != (cpuTimes{busy: 200, total: 1000}) {
+	if got != (cpuTimes{busy: 200, iowait: 100, total: 1000}) {
 		t.Fatalf("readCPU = %+v, want busy 200 of 1000", got)
 	}
 	mem, err := readMemory(dir)
@@ -63,6 +63,45 @@ func TestReadCPUAndMemory(t *testing.T) {
 	}
 	if _, ok := cpuUtil(got, got); ok {
 		t.Fatal("cpuUtil over no elapsed time reported a value")
+	}
+	// No previous reading: not the average since boot.
+	if _, ok := cpuUtil(cpuTimes{}, got); ok {
+		t.Fatal("cpuUtil from no reading reported a value")
+	}
+	// +50 busy, +50 idle, iowait back 20: 50/80 = 0.625 for a true 0.5.
+	if u, ok := cpuUtil(cpuTimes{busy: 1000, iowait: 100, total: 2000}, cpuTimes{busy: 1050, iowait: 80, total: 2080}); ok {
+		t.Fatalf("cpuUtil with iowait going backwards = %v, want no value", u)
+	}
+}
+
+// A failed sample drops the last load instead of reporting it forever.
+func TestFailedSampleClearsLoad(t *testing.T) {
+	dir := t.TempDir()
+	s := newServer(t, t.TempDir())
+	s.SetLoad(NodeLoad{CPU: 0.9, Memory: 0.9})
+	writeProc(t, dir, "cpu  100 0 100 800 0 0 0 0 0 0\n")
+	if err := os.Remove(filepath.Join(dir, "meminfo")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sampleLoad(dir, cpuTimes{busy: 1, total: 2}); err == nil {
+		t.Fatal("sampleLoad without meminfo succeeded")
+	}
+	if l := s.currentLoad(); l != nil {
+		t.Fatalf("load after a failed sample = %+v, want none", *l)
+	}
+
+	// Readable, but no CPU time passed: no usable share, so no load either.
+	s.SetLoad(NodeLoad{CPU: 0.9, Memory: 0.9})
+	writeProc(t, dir, "cpu  100 0 100 800 0 0 0 0 0 0\n")
+	same, err := readCPU(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sampleLoad(dir, same); err != nil {
+		t.Fatal(err)
+	}
+	if l := s.currentLoad(); l != nil {
+		t.Fatalf("load after an interval with no CPU time = %+v, want none", *l)
 	}
 }
 

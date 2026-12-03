@@ -65,9 +65,9 @@ type Server struct {
 	// ScaleBytes makes the score byte-aware: a node scores
 	// MaxScore × (1 − missing ÷ max(closure bytes, ScaleBytes)). For a
 	// closure of ScaleBytes or more that is the share of the closure the
-	// node holds. A smaller closure costs little to fetch anywhere, so every
-	// node scores near MaxScore and the cache stops outweighing the balance
-	// plugins. Zero scores the held share alone.
+	// node holds. Below it a node is docked only by the bytes it misses
+	// against ScaleBytes, so a small fetch costs little and the cache stops
+	// outweighing the balance plugins. Zero scores the held share alone.
 	ScaleBytes uint64
 
 	// Load awareness, after LRScheduler's dynamic weight. A node's score is
@@ -325,7 +325,13 @@ func Score(missing, total, scale uint64, loadFactor float64) int64 {
 	}
 	denom := max(total, scale)
 	base := MaxScore * (1 - float64(missing)/float64(denom))
-	return int64(math.Round(base * loadFactor))
+	// Clamped so no load factor (above 1, negative, NaN) leaves the
+	// extender API's 0..MaxScore range.
+	v := math.Round(base * loadFactor)
+	if !(v > 0) {
+		return 0
+	}
+	return int64(min(v, MaxScore))
 }
 
 // stddev is the population standard deviation; 0 for fewer than two values.

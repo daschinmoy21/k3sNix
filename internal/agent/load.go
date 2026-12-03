@@ -62,25 +62,32 @@ func (s *Server) RunLoadSampler(interval time.Duration, stop <-chan struct{}) {
 }
 
 // sampleLoad reads the CPU times and memory use now, records the load since
-// prev, and returns the CPU times for the next sample.
+// prev, and returns the CPU times for the next sample. A failed read or an
+// interval with no usable CPU share clears the load rather than leaving a
+// stale one: the extender then treats the node as unloaded, as it does an
+// agent that reports no load.
 func (s *Server) sampleLoad(proc string, prev cpuTimes) (cpuTimes, error) {
 	cur, err := readCPU(proc)
 	if err != nil {
+		s.load.Store(nil)
 		return prev, err
 	}
 	mem, err := readMemory(proc)
 	if err != nil {
+		s.load.Store(nil)
 		return prev, err
 	}
 	if cpu, ok := cpuUtil(prev, cur); ok {
 		s.SetLoad(NodeLoad{CPU: cpu, Memory: mem})
+	} else {
+		s.load.Store(nil)
 	}
 	return cur, nil
 }
 
 // cpuTimes are the aggregate jiffies of the "cpu" line of /proc/stat.
 type cpuTimes struct {
-	busy, total uint64
+	busy, iowait, total uint64
 }
 
 func readCPU(proc string) (cpuTimes, error) {
@@ -107,7 +114,11 @@ func readCPU(proc string) (cpuTimes, error) {
 				return cpuTimes{}, fmt.Errorf("stat: %q: %w", sc.Text(), err)
 			}
 			t.total += n
-			if i != 3 && i != 4 { // idle, iowait
+			switch i {
+			case 3: // idle
+			case 4:
+				t.iowait = n
+			default:
 				t.busy += n
 			}
 		}
@@ -119,9 +130,12 @@ func readCPU(proc string) (cpuTimes, error) {
 	return cpuTimes{}, errors.New("stat: no cpu line")
 }
 
-// cpuUtil is the busy share between two readings.
+// cpuUtil is the busy share between two readings. A zero prev is no
+// reading (the first read failed), not a time before boot. iowait may go
+// backwards (proc(5)), which shrinks the total and overstates the share,
+// so such an interval gives no value.
 func cpuUtil(prev, cur cpuTimes) (float64, bool) {
-	if cur.total <= prev.total || cur.busy < prev.busy {
+	if prev.total == 0 || cur.total <= prev.total || cur.busy < prev.busy || cur.iowait < prev.iowait {
 		return 0, false
 	}
 	return float64(cur.busy-prev.busy) / float64(cur.total-prev.total), true
