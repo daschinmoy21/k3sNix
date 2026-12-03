@@ -35,7 +35,8 @@ const (
 // a peer never has to be trusted.
 //
 // PodUID, when set, makes the agent hold a GC root for that pod on the
-// closure once the fetch succeeds.
+// closure once the fetch succeeds. Without it the closure is held only
+// while the fetch runs, and nothing roots it once the fetch returns.
 type FetchReq struct {
 	ID     string `json:"id"`
 	Label  string `json:"label"`

@@ -81,10 +81,7 @@ func (m NixMaterializer) Materialize(p closure.Path, f *os.File, cl map[string]c
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	storeDir := m.StoreDir
-	if storeDir == "" {
-		storeDir = "/nix/store"
-	}
+	storeDir := m.storeDir()
 	if err := os.WriteFile(filepath.Join(staging, "nix-cache-info"), []byte("StoreDir: "+storeDir+"\n"), 0o644); err != nil {
 		return err
 	}
@@ -120,13 +117,18 @@ func (m NixMaterializer) Materialize(p closure.Path, f *os.File, cl map[string]c
 	return nil
 }
 
+// storeDir is the store the daemon calls its paths by.
+func (m NixMaterializer) storeDir() string {
+	if m.StoreDir == "" {
+		return "/nix/store"
+	}
+	return m.StoreDir
+}
+
 // invalid returns the basenames of paths that Nix does not count as valid
 // in the store, asking under StoreDir, the name the daemon knows them by.
 func (m NixMaterializer) invalid(paths []string) (map[string]bool, error) {
-	storeDir := m.StoreDir
-	if storeDir == "" {
-		storeDir = "/nix/store"
-	}
+	storeDir := m.storeDir()
 	args := []string{"--check-validity", "--print-invalid"}
 	if m.To != "" {
 		args = append([]string{"--store", m.To}, args...)

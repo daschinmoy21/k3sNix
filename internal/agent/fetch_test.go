@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -446,6 +447,13 @@ func TestFetchIntoNixStore(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "/nix/store/"+fLibName) {
 		t.Fatalf("nix path-info lacks the lib reference: %s", out)
+	}
+	// Without the catalog, references come from nix-store, asked in the
+	// materializer's store.
+	bare := newServer(t, storeDir)
+	bare.Materializer = n.Materializer
+	if refs := bare.references(filepath.Join(storeDir, fAppName)); !slices.Contains(refs, fLibName) {
+		t.Fatalf("references %v lack %s", refs, fLibName)
 	}
 }
 

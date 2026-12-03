@@ -681,9 +681,13 @@ func (s *Server) references(path string) []string {
 		}
 	} else {
 		// Ask under the name the host's Nix knows: the agent may see the
-		// store elsewhere (-nix-store-dir).
-		out, err := exec.Command("nix-store", "-q", "--references",
-			filepath.Join(s.nixStoreDir(), filepath.Base(path))).Output()
+		// store elsewhere (-nix-store-dir), and the materializer may name
+		// another store (tests' chroot stores).
+		args := []string{"-q", "--references", filepath.Join(s.nixStoreDir(), filepath.Base(path))}
+		if nm, ok := s.Materializer.(NixMaterializer); ok && nm.To != "" {
+			args = []string{"--store", nm.To, "-q", "--references", filepath.Join(nm.storeDir(), filepath.Base(path))}
+		}
+		out, err := exec.Command("nix-store", args...).Output()
 		if err != nil {
 			s.logError("references", path, cmdError("nix-store -q --references", err))
 		}
