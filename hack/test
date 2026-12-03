@@ -92,10 +92,17 @@ vm() {
     # leaves its logs and anything it copied out, and a cached result
     # can never skip the run.
     drv=$(nix build --no-link --print-out-paths -L "${K3SNIX_FLAKE:-.}#tests.$name.driver")
-    if ! "$drv/bin/nixos-test-driver" -o "$out" 2>&1 | tee "$out/driver.log"; then
+    # The driver keeps each VM's state, including the Nix store image that
+    # useNixStoreImage builds at boot, under XDG_RUNTIME_DIR. That is a
+    # small tmpfs (/run/user/<uid>), which the store images overflow, so
+    # point it at a disk-backed directory, outside $out so failure
+    # artifacts don't upload the images, and remove it after each test.
+    state=$(mktemp -d "${TMPDIR:-/tmp}/k3snix-vm-$name.XXXXXX")
+    if ! XDG_RUNTIME_DIR="$state" "$drv/bin/nixos-test-driver" -o "$out" 2>&1 | tee "$out/driver.log"; then
       failed+=("$name")
       echo "== VM test $name failed. Reproduce locally: hack/test vm $name" >&2
     fi
+    rm -rf "$state"
   done
   if [ "${#failed[@]}" -gt 0 ]; then
     echo "== failed VM tests: ${failed[*]}" >&2
