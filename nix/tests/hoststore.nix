@@ -6,10 +6,12 @@
 #           deploy/nix-node/10-agent-daemonset.yaml, and the pods from
 #           deploy/examples/hello-hoststore.yaml with the host's /nix/store.
 #
-# Checks, the same on both runtimes: hello and coreutils pods run from store
-# paths the init container fetched, a pod cannot write to the store, each pod
-# holds a GC root that keeps its closure through nix-collect-garbage, and a
-# deleted pod's root is removed so its paths can be collected.
+# Checks, the same on both runtimes: a hello pod runs from store paths the
+# init container fetched, a coreutils pod runs from paths the node already
+# has without fetching any, a pod cannot write to the store, hello's pod root
+# keeps its closure through nix-collect-garbage, and a deleted pod's root is
+# removed so its paths can be collected. Only hello tests the roots: the
+# node's system closure roots coreutils anyway.
 #
 # Placement is not tested here (one node, default scheduler); the k3d smoke
 # covers the extender.
@@ -163,26 +165,26 @@ pkgs.testers.runNixOSTest {
         assert r["fetched_bytes"] > 0 and r["fetched_bytes"] == r["predicted_bytes"], r
         node.succeed(f"nix-store --verify-path {hello_root}")
 
-    # coreutils is in the node's own system closure, so this fetch finds it all local.
-    with subtest("coreutils runs, fetching only what the node lacks"):
+    # The pinned coreutils is the one in the node's own system closure.
+    with subtest("coreutils runs from the node's store, fetching nothing"):
+        node.succeed(f"nix-store --verify-path {tools_root}")
         run_pod("tools", tools_root, ["$(ROOT)/bin/sleep", "3600"])
         node.wait_until_succeeds("kubectl wait --for=condition=Ready pod/tools --timeout=10s", timeout=300)
         r = init_reply("tools")
-        assert r["fetched_bytes"] == r["predicted_bytes"], r
+        assert r["fetched_bytes"] == 0 and r["predicted_bytes"] == 0, r
         assert r["local_hits"] > 0, r
-        print(f"tools: fetched {r['fetched_bytes']} bytes, {r['local_hits']} paths already local")
 
     with subtest("a pod cannot write to the host store"):
         err = node.fail(f"kubectl exec tools -c app -- {tools_root}/bin/touch /nix/store/k3snix-write-test 2>&1")
         assert "Read-only file system" in err, err
         node.fail("test -e /nix/store/k3snix-write-test")
 
-    with subtest("each pod's root keeps its closure through garbage collection"):
+    # Only hello proves the root: nothing else on the node holds it.
+    with subtest("each pod has a root, and hello's keeps its closure through garbage collection"):
         uids = sorted(node.succeed(f"kubectl get pod {p} -o jsonpath='{{.metadata.uid}}'") for p in ["hello", "tools"])
         assert pod_roots() == uids, (pod_roots(), uids)
         node.succeed("nix-collect-garbage")
         node.succeed(f"nix-store --verify-path {hello_root}")
-        node.succeed(f"nix-store --verify-path {tools_root}")
 
     with subtest("a deleted pod's root goes, and its paths with the next collection"):
         tools_uid = node.succeed("kubectl get pod tools -o jsonpath='{.metadata.uid}'")
@@ -190,7 +192,5 @@ pkgs.testers.runNixOSTest {
         node.wait_until_succeeds(f"test \"$(ls {roots})\" = {tools_uid}", timeout=120)
         node.succeed("nix-collect-garbage")
         node.fail(f"test -e {hello_root}")
-        node.succeed(f"kubectl exec tools -c app -- {tools_root}/bin/true")
-        node.succeed(f"nix-store --verify-path {tools_root}")
   '';
 }

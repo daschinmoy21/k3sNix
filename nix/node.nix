@@ -163,7 +163,15 @@ in
       # NixOS defaults to journald, which leaves cri-dockerd no log file to
       # link under /var/log/pods, so kubectl logs fails.
       logDriver = "json-file";
-      daemon.settings.insecure-registries = lib.optional (cfg.registry != null) cfg.registry;
+      daemon.settings = {
+        insecure-registries = lib.optional (cfg.registry != null) cfg.registry;
+        # The kubelet cannot rotate docker's logs, and json-file keeps them
+        # all by default.
+        log-opts = {
+          max-size = "10m";
+          max-file = "3";
+        };
+      };
     };
 
     environment.etc."rancher/k3s/registries.yaml" =
