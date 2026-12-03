@@ -65,6 +65,7 @@ nix build .#comparison      # store paths vs OCI layers on the same workloads
 nix develop -c bash hack/k3s-docker-live.sh # k3snix rule vs real K3s + Docker, fine/coarse
 nix develop -c bash hack/compare-live.sh    # supporting nix copy / docker pull validation
 nix build .#tests.hoststore-docker -L      # NixOS VM: host-store pods on K3s --docker (needs KVM)
+nix build .#tests.cluster-docker -L        # NixOS VMs: 1 server + 3 workers, both host-store arms (needs KVM, ~8 GB RAM)
 ```
 
 [docs/comparison.md](docs/comparison.md) describes the k3snix versus normal

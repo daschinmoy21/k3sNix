@@ -18,24 +18,14 @@
   imageNix,
   closures,
 }:
+let
+  common = import ./common.nix { inherit pkgs k3snix closures; };
+in
 pkgs.testers.runNixOSTest {
   name = "k3snix-agent-nix";
 
   nodes = {
-    origin = {
-      # Only this system's closure in the store, not the host's whole store.
-      virtualisation.useNixStoreImage = true;
-      virtualisation.writableStore = true;
-      networking.firewall.allowedTCPPorts = [ 9877 ];
-      # The manifests reference every path they describe, so the origin's
-      # store holds all of them. The node's catalog is copied from here.
-      environment.etc."k3snix-catalog".source = "${closures}/manifests";
-      systemd.services.k3snix-origin = {
-        wantedBy = [ "multi-user.target" ];
-        path = [ pkgs.nix ];
-        serviceConfig.ExecStart = "${k3snix}/bin/k3snix-agent -listen=:9877 -store=/nix/store -catalog=${closures}/manifests -catalog-only";
-      };
-    };
+    origin = common.origin;
 
     node = {
       virtualisation.useNixStoreImage = true;
@@ -53,7 +43,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import json
+    ${common.pythonHelpers}
 
     uid = "0f0e0d0c-0000-4000-8000-000000000052"
     roots = "/nix/var/nix/gcroots/k3snix"
@@ -62,15 +52,7 @@ pkgs.testers.runNixOSTest {
     origin.wait_for_open_port(9877)
     node.wait_for_unit("docker.service")
 
-    # The node's catalog is copied from the origin as text. Naming the
-    # manifests in this script would put every path they reference into
-    # the node's store (the test driver adds the script's references to
-    # each VM), and the fetch would have nothing to do.
-    node.succeed("mkdir -p /catalog")
-    for name in origin.succeed("ls /etc/k3snix-catalog").split():
-        data = origin.succeed(f"cat /etc/k3snix-catalog/{name}")
-        node.succeed(f"cat > /catalog/{name} <<'EOF'\n{data}\nEOF")
-    manifest = json.loads(node.succeed("cat /catalog/share-a.json"))
+    manifest = copy_catalog(node)["share-a"]
     root = manifest["root"]
     paths = {p["path"]: p for p in manifest["paths"]}
     node.fail(f"test -e {root}")
