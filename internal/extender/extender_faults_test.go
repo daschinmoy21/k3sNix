@@ -2,6 +2,7 @@ package extender
 
 import (
 	"bytes"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -78,8 +79,12 @@ func TestPrioritizeBadAgentRepliesScoreZero(t *testing.T) {
 func TestScoreStaysInRange(t *testing.T) {
 	for _, total := range []uint64{0, 1, 7, 1000, 1 << 40, ^uint64(0)} {
 		for _, missing := range []uint64{0, 1, total / 3, total / 2, total, total + 1, ^uint64(0)} {
-			if s := Score(missing, total); s < 0 || s > MaxScore {
-				t.Errorf("Score(%d, %d) = %d, outside [0, %d]", missing, total, s, MaxScore)
+			for _, scale := range []uint64{0, 1, DefaultScaleBytes, ^uint64(0)} {
+				for _, factor := range []float64{0, 0.5, 1, 1.5, -1, math.NaN()} {
+					if s := Score(missing, total, scale, factor); s < 0 || s > MaxScore {
+						t.Errorf("Score(%d, %d, %d, %v) = %d, outside [0, %d]", missing, total, scale, factor, s, MaxScore)
+					}
+				}
 			}
 		}
 	}
