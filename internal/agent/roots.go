@@ -27,7 +27,9 @@ import (
 // podUID matches a Kubernetes UID: hex digits and dashes.
 var podUID = regexp.MustCompile(`^[0-9a-f-]{1,64}$`)
 
-// addRoot points RootsDir/uid at the closure's root path, atomically.
+// addRoot points RootsDir/uid at the closure's root path, atomically. The
+// link names the path under the host's store directory, since Nix on the
+// host is what reads the roots.
 func (s *Server) addRoot(uid string, c closure.Closure) error {
 	if s.RootsDir == "" {
 		return errors.New("pod roots are disabled (no -gcroots-dir)")
@@ -38,16 +40,48 @@ func (s *Server) addRoot(uid string, c closure.Closure) error {
 	if c.Root == "" {
 		return errors.New("closure has no root path")
 	}
+	if !s.present(closure.Path{Path: c.Root}) {
+		return fmt.Errorf("closure root %s is not in the store", filepath.Base(c.Root))
+	}
 	if err := os.MkdirAll(s.RootsDir, 0o755); err != nil {
 		return err
 	}
-	target := filepath.Join(s.Store.Dir, filepath.Base(c.Root))
+	target := filepath.Join(s.nixStoreDir(), filepath.Base(c.Root))
 	tmp := filepath.Join(s.RootsDir, ".tmp-"+uid)
 	os.Remove(tmp)
 	if err := os.Symlink(target, tmp); err != nil {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(s.RootsDir, uid))
+}
+
+// holdPrefix names the per-fetch root directories in RootsDir. The dot
+// keeps them out of roots(), which only reads pod UIDs.
+const holdPrefix = ".fetch-"
+
+// holdPaths roots every path of c for the length of one fetch: a directory
+// in RootsDir with a link per path, written before any import starts.
+// nix-collect-garbage reads its roots afresh on every run and skips a link
+// whose target is not valid yet, so each path is kept from the moment its
+// import makes it valid; a collection already running keeps it through the
+// import's temporary root. The caller removes the directory once the pod's
+// root holds the closure.
+func (s *Server) holdPaths(c closure.Closure) (string, error) {
+	if err := os.MkdirAll(s.RootsDir, 0o755); err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp(s.RootsDir, holdPrefix)
+	if err != nil {
+		return "", err
+	}
+	for _, p := range c.Paths {
+		name := filepath.Base(p.Path)
+		if err := os.Symlink(filepath.Join(s.nixStoreDir(), name), filepath.Join(dir, name)); err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+	}
+	return dir, nil
 }
 
 // roots returns pod UID -> root store path for every pod root.
@@ -88,6 +122,15 @@ func (s *Server) Reconcile() (int, error) {
 	if _, err := os.Stat(s.PodsDir); err != nil {
 		// Without the kubelet directory every pod would look deleted.
 		return 0, fmt.Errorf("pods dir: %w", err)
+	}
+	// Holds a crashed agent left behind would keep their paths forever.
+	// With no fetch running, none is live.
+	if s.gcMu.TryLock() {
+		stale, _ := filepath.Glob(filepath.Join(s.RootsDir, holdPrefix+"*"))
+		for _, dir := range stale {
+			os.RemoveAll(dir)
+		}
+		s.gcMu.Unlock()
 	}
 	roots, err := s.roots()
 	if err != nil {

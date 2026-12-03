@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -446,5 +447,51 @@ func TestFetchIntoNixStore(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "/nix/store/"+fLibName) {
 		t.Fatalf("nix path-info lacks the lib reference: %s", out)
+	}
+	// Without the catalog, references come from nix-store, asked in the
+	// materializer's store.
+	bare := newServer(t, storeDir)
+	bare.Materializer = n.Materializer
+	if refs := bare.references(filepath.Join(storeDir, fAppName)); !slices.Contains(refs, fLibName) {
+		t.Fatalf("references %v lack %s", refs, fLibName)
+	}
+}
+
+func TestFetchReimportsAPathNixDoesNotCountAsValid(t *testing.T) {
+	if _, err := exec.LookPath("nix"); err != nil {
+		t.Skip("nix not on PATH")
+	}
+	f := newFetchFixture(t)
+	_, origin := f.serve(t, f.origin, nil)
+	root := t.TempDir()
+	storeDir := filepath.Join(root, "nix", "store")
+	mustDir(t, storeDir)
+	// What a crashed import or a collection mid-delete leaves: the
+	// directory, unregistered and without a lock.
+	mustDir(t, filepath.Join(storeDir, fLibcName))
+	n, srv := f.serve(t, storeDir, nil)
+	n.Origin = origin.URL
+	n.Materializer = NixMaterializer{To: root}
+	t.Cleanup(func() { chmodTree(root) })
+
+	code, r, raw := postFetch(t, srv.URL, `{"label":"app"}`)
+	if code != http.StatusOK {
+		t.Fatalf("fetch status %d: %s", code, raw)
+	}
+	if r.LocalHits != 0 || r.FetchedBytes != f.totalBytes() {
+		t.Fatalf("fetch %+v: want libc imported again, not counted as a local hit", r)
+	}
+	f.assertSameNARs(t, storeDir)
+}
+
+func TestValidityErrorsCarryNixOutput(t *testing.T) {
+	if _, err := exec.LookPath("nix-store"); err != nil {
+		t.Skip("nix-store not on PATH")
+	}
+	// A store nix-store cannot open: the error must say why, not only
+	// "exit status 1".
+	_, err := NixMaterializer{To: "bogus://store"}.invalid([]string{"/nix/store/" + fLibName})
+	if err == nil || !strings.Contains(err.Error(), "bogus") {
+		t.Fatalf("error %v lacks nix-store's message", err)
 	}
 }

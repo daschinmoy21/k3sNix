@@ -3,6 +3,7 @@ package agent
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -80,10 +81,7 @@ func (m NixMaterializer) Materialize(p closure.Path, f *os.File, cl map[string]c
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	storeDir := m.StoreDir
-	if storeDir == "" {
-		storeDir = "/nix/store"
-	}
+	storeDir := m.storeDir()
 	if err := os.WriteFile(filepath.Join(staging, "nix-cache-info"), []byte("StoreDir: "+storeDir+"\n"), 0o644); err != nil {
 		return err
 	}
@@ -117,6 +115,46 @@ func (m NixMaterializer) Materialize(p closure.Path, f *os.File, cl map[string]c
 		return fmt.Errorf("nix copy %s: %v: %s", p.Path, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// storeDir is the store the daemon calls its paths by.
+func (m NixMaterializer) storeDir() string {
+	if m.StoreDir == "" {
+		return "/nix/store"
+	}
+	return m.StoreDir
+}
+
+// invalid returns the basenames of paths that Nix does not count as valid
+// in the store, asking under StoreDir, the name the daemon knows them by.
+func (m NixMaterializer) invalid(paths []string) (map[string]bool, error) {
+	storeDir := m.storeDir()
+	args := []string{"--check-validity", "--print-invalid"}
+	if m.To != "" {
+		args = append([]string{"--store", m.To}, args...)
+	}
+	for _, p := range paths {
+		args = append(args, filepath.Join(storeDir, filepath.Base(p)))
+	}
+	out, err := exec.Command("nix-store", args...).Output()
+	if err != nil {
+		return nil, cmdError("nix-store --check-validity", err)
+	}
+	invalid := map[string]bool{}
+	for _, line := range strings.Fields(string(out)) {
+		invalid[filepath.Base(line)] = true
+	}
+	return invalid, nil
+}
+
+// cmdError wraps the error of an exec.Cmd's Output with what the command
+// printed on stderr, which Output keeps in the ExitError.
+func cmdError(what string, err error) error {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+		return fmt.Errorf("%s: %w: %s", what, err, strings.TrimSpace(string(ee.Stderr)))
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 func writeNarinfo(dir string, p closure.Path) error {

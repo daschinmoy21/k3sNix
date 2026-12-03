@@ -35,7 +35,8 @@ const (
 // a peer never has to be trusted.
 //
 // PodUID, when set, makes the agent hold a GC root for that pod on the
-// closure once the fetch succeeds.
+// closure once the fetch succeeds. Without it the closure is held only
+// while the fetch runs, and nothing roots it once the fetch returns.
 type FetchReq struct {
 	ID     string `json:"id"`
 	Label  string `json:"label"`
@@ -159,6 +160,16 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 	}
 	s.gcMu.RLock()
 	defer s.gcMu.RUnlock()
+	if s.RootsDir != "" {
+		hold, err := s.holdPaths(c)
+		if err != nil {
+			s.logError("fetch", c.Label, err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		// Runs after addRoot below: the pod's root holds the closure first.
+		defer os.RemoveAll(hold)
+	}
 	resp, err := s.Fetch(r.Context(), c)
 	if err == nil && req.PodUID != "" {
 		if err = s.addRoot(req.PodUID, c); err == nil {
@@ -187,7 +198,10 @@ func (s *Server) Fetch(ctx context.Context, c closure.Closure) (FetchResp, error
 	if err := s.Store.Refresh(); err != nil {
 		return FetchResp{}, fmt.Errorf("store listing: %w", err)
 	}
-	m := s.Store.Missing(c)
+	m, err := s.validHaves(c, s.Store.Missing(c))
+	if err != nil {
+		return FetchResp{}, err
+	}
 	resp := FetchResp{
 		Closure:        c.Fingerprint(),
 		Label:          c.Label,
@@ -352,9 +366,46 @@ func (s *Server) fetchCoalesced(ctx context.Context, p closure.Path, byPath map[
 	return FetchedPath{Path: p.Path, Source: source, Bytes: n}, err
 }
 
-// present reports whether p is installed in the store and not being
-// written by nix (no lock file beside it).
+// validHaves moves paths the store listing shows but Nix does not count as
+// valid back to missing, so they are fetched again. The listing only sees
+// a directory, which a collection that has invalidated the path, or an
+// import that crashed, can leave behind.
+func (s *Server) validHaves(c closure.Closure, m closure.Missing) (closure.Missing, error) {
+	nm, ok := s.Materializer.(NixMaterializer)
+	if !ok || m.HavePaths == 0 {
+		return m, nil
+	}
+	missing := make(map[string]bool, len(m.MissingPaths))
+	for _, p := range m.MissingPaths {
+		missing[p] = true
+	}
+	var have []string
+	for _, p := range c.Paths {
+		if !missing[p.Path] {
+			have = append(have, p.Path)
+		}
+	}
+	invalid, err := nm.invalid(have)
+	if err != nil || len(invalid) == 0 {
+		return m, err
+	}
+	valid := make(map[string]struct{}, len(have))
+	for _, p := range have {
+		if !invalid[filepath.Base(p)] {
+			valid[p] = struct{}{}
+		}
+	}
+	return closure.MissingAgainst(c, valid), nil
+}
+
+// present reports whether p is installed in the store: valid to Nix with
+// the nix materializer, otherwise listed and not being written by nix (no
+// lock file beside it).
 func (s *Server) present(p closure.Path) bool {
+	if nm, ok := s.Materializer.(NixMaterializer); ok {
+		invalid, err := nm.invalid([]string{p.Path})
+		return err == nil && len(invalid) == 0
+	}
 	full := filepath.Join(s.Store.Dir, filepath.Base(p.Path))
 	if _, err := os.Lstat(full); err != nil {
 		return false
