@@ -257,7 +257,10 @@ pkgs.testers.runNixOSTest {
         assert scores == {w: (10 if w == warm else 0) for w in workers}, scores
         assert pod_node("placed") == warm, (pod_node("placed"), scores)
 
-    with subtest("k3snix arm: the extender scores the warm worker highest"):
+    # Every node holds nearly all of hello, so the scores barely differ and
+    # this is no placement test (unrelated-b above is): it checks the
+    # extender sees what each worker is missing.
+    with subtest("k3snix arm: the extender sees what each worker is missing"):
         run_pod("hello-k3snix", hello_root, ["$(ROOT)/bin/hello"], "k3snix")
         wait_phase("hello-k3snix")
         assert kubectl("logs hello-k3snix -c app").strip() == "Hello, world!"
