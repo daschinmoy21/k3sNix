@@ -728,15 +728,18 @@ if probe "$warm_pod" "$ext_url" >"$tmp/extender-metrics.txt" 2>/dev/null; then
 fi
 
 # Working set and CPU per pod from the kubelet summary API, which reports
-# the same way on every runtime. CPU is the agents' total over the run.
+# the same way on every runtime. CPU is the agents' total over the run. A
+# working set of 0 is a container the kubelet has not sampled yet: it is
+# left out, so the metric is absent rather than a 0 that the comparison
+# reads as an infinite increase on the next run.
 for node in $(kubectl get nodes -o name); do
   kubectl get --raw "/api/v1/nodes/${node#node/}/proxy/stats/summary" 2>/dev/null |
     jq -c '.pods[] | select(.podRef.namespace == "k3snix")
       | {pod: .podRef.name, ws: .memory.workingSetBytes, cpu: .cpu.usageCoreNanoSeconds}' || true
 done >"$tmp/summary.jsonl"
-record agent_working_set_bytes_max "$(jq -s '[.[] | select(.pod | startswith("k3snix-agent")) | .ws // empty] | max // null' "$tmp/summary.jsonl")" resource bytes
+record agent_working_set_bytes_max "$(jq -s '[.[] | select(.pod | startswith("k3snix-agent")) | select(.ws > 0) | .ws] | max // null' "$tmp/summary.jsonl")" resource bytes
 record agent_cpu_seconds_total "$(jq -s '[.[] | select(.pod | startswith("k3snix-agent")) | .cpu // empty] | if length > 0 then (add / 1e6 | round / 1000) else null end' "$tmp/summary.jsonl")" resource seconds
-record extender_working_set_bytes "$(jq -s '[.[] | select(.pod | startswith("k3snix-extender")) | .ws // empty] | max // null' "$tmp/summary.jsonl")" resource bytes
+record extender_working_set_bytes "$(jq -s '[.[] | select(.pod | startswith("k3snix-extender")) | select(.ws > 0) | .ws] | max // null' "$tmp/summary.jsonl")" resource bytes
 
 # Peak memory of each agent pod's cgroup, read on the host side of the k3d
 # node containers. Not every kernel or cgroup layout exposes it.
