@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"k3snix/internal/closure"
@@ -160,4 +161,97 @@ func pathEntry(t *testing.T, store, name string, refs ...string) closure.Path {
 		p.References = append(p.References, "/nix/store/"+r)
 	}
 	return p
+}
+
+// holdChecker records, at every import, which paths the per-fetch hold
+// roots.
+type holdChecker struct {
+	Materializer
+	roots string
+	mu    *sync.Mutex
+	held  map[string][]string // path imported -> basenames held at the time
+}
+
+func (h holdChecker) Materialize(p closure.Path, f *os.File, cl map[string]closure.Path) error {
+	links, _ := filepath.Glob(filepath.Join(h.roots, holdPrefix+"*", "*"))
+	var names []string
+	for _, l := range links {
+		names = append(names, filepath.Base(l))
+	}
+	h.mu.Lock()
+	h.held[filepath.Base(p.Path)] = names
+	h.mu.Unlock()
+	return h.Materializer.Materialize(p, f, cl)
+}
+
+func TestFetchHoldsEveryPathUntilThePodRoot(t *testing.T) {
+	f := newFetchFixture(t)
+	_, origin := f.serve(t, f.origin, nil)
+	dir, roots, pods := t.TempDir(), t.TempDir(), t.TempDir()
+	n, srv := f.serve(t, dir, nil)
+	n.Origin = origin.URL
+	n.RootsDir = roots
+	n.PodsDir = pods
+	h := holdChecker{Materializer: n.Materializer, roots: roots, mu: &sync.Mutex{}, held: map[string][]string{}}
+	n.Materializer = h
+
+	if code, _, raw := postFetch(t, srv.URL, `{"label":"app","pod_uid":"`+uidA+`"}`); code != 200 {
+		t.Fatalf("fetch: %d %s", code, raw)
+	}
+	// Every import, the first included, ran with all three paths rooted,
+	// so a collection between two imports keeps what the first installed.
+	want := strings.Join([]string{fAppName, fLibName, fLibcName}, ",")
+	if len(h.held) != 3 {
+		t.Fatalf("imported %d paths, want 3", len(h.held))
+	}
+	for path, names := range h.held {
+		if got := strings.Join(names, ","); got != want {
+			t.Fatalf("importing %s, held %q; want %q", path, got, want)
+		}
+	}
+	if stale, _ := filepath.Glob(filepath.Join(roots, holdPrefix+"*")); len(stale) != 0 {
+		t.Fatalf("hold left behind: %v", stale)
+	}
+	if _, err := os.Readlink(filepath.Join(roots, uidA)); err != nil {
+		t.Fatalf("pod root missing: %v", err)
+	}
+}
+
+func TestReconcileDropsHoldsOnlyWhenNoFetchRuns(t *testing.T) {
+	n := newServer(t, t.TempDir())
+	n.RootsDir = t.TempDir()
+	n.PodsDir = t.TempDir()
+	hold, err := n.holdPaths(closure.Closure{Paths: []closure.Path{{Path: "/nix/store/" + fLibName}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n.gcMu.RLock() // a fetch is running
+	if _, err := n.Reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	n.gcMu.RUnlock()
+	if _, err := os.Stat(hold); err != nil {
+		t.Fatalf("hold of a running fetch removed: %v", err)
+	}
+
+	// Nothing runs: the hold is a crashed agent's leftover.
+	if _, err := n.Reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(hold); !os.IsNotExist(err) {
+		t.Fatalf("stale hold kept: %v", err)
+	}
+}
+
+func TestAddRootRefusesAMissingRoot(t *testing.T) {
+	n := newServer(t, t.TempDir())
+	n.RootsDir = t.TempDir()
+	err := n.addRoot(uidA, closure.Closure{Root: "/nix/store/" + fAppName})
+	if err == nil || !strings.Contains(err.Error(), "not in the store") {
+		t.Fatalf("addRoot = %v, want a refusal", err)
+	}
+	if _, err := os.Lstat(filepath.Join(n.RootsDir, uidA)); err == nil {
+		t.Fatal("root written for a path the store lacks")
+	}
 }

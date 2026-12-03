@@ -123,15 +123,18 @@ Rules:
 
   The configuration is `nixosModules.node` (`nix/node.nix`). A cluster
   imports it with its own hardware module and sets `k3snix.node`: `arm`,
-  `runtime`, `role`, `serverAddr`, `tokenFile`, `privateInterface` and,
-  for the OCI arms, `registry`. Every variant:
+  `runtime`, `role`, `serverAddr`, `tokenFile`, `privateInterface`,
+  `nodeIP` (its address on `privateInterface`) and, for the OCI arms,
+  `registry`. Every variant:
 
   - runs the same K3s, with traefik and servicelb disabled on every arm,
     and labels the node `k3snix.io/arm` and `k3snix.io/runtime`;
   - on `docker`, starts K3s with `--docker`, and both runtimes pull from
     the in-cluster registry over plain HTTP;
-  - disables the kubelet's image GC and automatic nix GC, since stores are
-    reset between runs and never collected during one;
+  - disables the kubelet's image GC, its disk eviction and automatic nix
+    GC, since stores are reset between runs and never collected during one.
+    Nothing frees disk space during a run, so nodes need the headroom
+    (`nix build .#tests.node-eviction -L` fills a node's disk to 98%);
   - on the host-store arms, prepares `/nix/var/nix/gcroots/k3snix` for the
     agent's per-pod roots;
   - opens only SSH publicly. The K3s, kubelet, flannel, agent and registry
