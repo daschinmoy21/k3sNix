@@ -310,7 +310,7 @@ func TestLoadedWarmNodeLosesOnSmallClosure(t *testing.T) {
 		if n.CPUUtil == nil || n.MemoryUtil == nil {
 			t.Errorf("trace for %s lacks load: %+v", n.Node, n)
 		}
-		if want := map[string]float64{warm: 0.25, cold: 1}[n.Node]; n.LoadFactor != want {
+		if want := map[string]float64{warm: 0.25, cold: 1}[n.Node]; n.LoadFactor == nil || *n.LoadFactor != want {
 			t.Errorf("node %s load factor %v, want %v", n.Node, n.LoadFactor, want)
 		}
 	}
@@ -373,5 +373,46 @@ func TestAgentURLBracketsIPv6(t *testing.T) {
 		if got := s.agentURL(candidate{name: "n", ip: tc.ip}); got != tc.want {
 			t.Errorf("agentURL(%s) = %s, want %s", tc.ip, got, tc.want)
 		}
+	}
+}
+
+// A node whose agent fails or sends an unusable reply scores as a cold
+// node: on a closure below the byte scale it is not pushed behind cold
+// nodes, which score near MaxScore there.
+func TestFailedAgentScoresAsColdNode(t *testing.T) {
+	cat := catalogDir(t)
+	cold := startAgent(t, cat)
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(broken.Close)
+	bogus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"bytes":2000,"total_bytes":1000}`))
+	}))
+	t.Cleanup(bogus.Close)
+
+	s, _ := newExtender(t, cat)
+	s.ScaleBytes = 1 << 20 // the 1000-byte closure is small
+	names := []string{cold, strings.TrimPrefix(broken.URL, "http://"), strings.TrimPrefix(bogus.URL, "http://")}
+	got := prioritize(t, s, Args{Pod: podJSON(map[string]string{RootAnnotation: root}), NodeNames: &names})
+	if got[cold] != 10 {
+		t.Fatalf("cold score %d, want 10 for a small closure", got[cold])
+	}
+	for _, n := range names[1:] {
+		if got[n] != got[cold] {
+			t.Errorf("node %s score %d, want the cold node's %d", n, got[n], got[cold])
+		}
+	}
+}
+
+// A skipped cycle has no load factor in its trace.
+func TestSkippedCycleTraceHasNoLoadFactor(t *testing.T) {
+	cat := catalogDir(t)
+	s, logs := newExtender(t, cat)
+	names := []string{startAgent(t, cat)}
+	prioritize(t, s, Args{Pod: podJSON(nil), NodeNames: &names})
+	if strings.Contains(logs.String(), "load_factor") {
+		t.Fatalf("skipped trace has a load factor: %s", logs)
 	}
 }

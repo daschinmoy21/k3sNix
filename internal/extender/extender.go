@@ -189,7 +189,7 @@ type NodeTrace struct {
 	TotalBytes   uint64   `json:"total_bytes"`
 	CPUUtil      *float64 `json:"cpu_util,omitempty"`
 	MemoryUtil   *float64 `json:"mem_util,omitempty"`
-	LoadFactor   float64  `json:"load_factor"`
+	LoadFactor   *float64 `json:"load_factor,omitempty"` // absent when the cycle was skipped
 	Score        int64    `json:"score"`
 	Error        string   `json:"error,omitempty"`
 }
@@ -206,11 +206,12 @@ type Trace struct {
 	Nodes     []NodeTrace `json:"nodes"`
 }
 
-// handlePrioritize scores every candidate 0 to MaxScore by the share of the
-// pod's closure bytes the node already holds. A pod without a known
-// closure, and a node whose agent fails or times out, scores 0: the
-// extender never fails the cycle and never blocks it longer than
-// AgentTimeout.
+// handlePrioritize scores every candidate 0 to MaxScore by the closure
+// bytes the node already holds (see Score). A pod without a known closure
+// scores 0 everywhere. A node whose agent fails, times out or sends an
+// unusable reply scores as a cold node, so an unhealthy agent neither
+// attracts nor repels pods: the extender never fails the cycle and never
+// blocks it longer than AgentTimeout.
 func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	args, ok := decodeArgs(w, r)
@@ -301,18 +302,34 @@ func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nod
 		}
 	}
 	spread := stddev(cpus)
+	size := closureBytes(c)
 	for i := range traces {
 		t := &traces[i]
-		if t.Error != "" {
-			continue
+		factor := 1.0
+		if spread >= s.HighSpread || (t.Error == "" && t.CPUUtil != nil && *t.CPUUtil >= s.HighCPU) {
+			factor = s.LoadedFactor
 		}
-		t.LoadFactor = 1
-		if spread >= s.HighSpread || (t.CPUUtil != nil && *t.CPUUtil >= s.HighCPU) {
-			t.LoadFactor = s.LoadedFactor
+		t.LoadFactor = &factor
+		missing, total := t.MissingBytes, t.TotalBytes
+		if t.Error != "" || total == 0 || missing > total {
+			// Nothing usable is known about this node, so score it as one
+			// that holds none of the closure. Scoring it 0 would penalise it
+			// against cold nodes, which score near MaxScore for a closure
+			// below ScaleBytes.
+			missing, total = size, size
 		}
-		t.Score = Score(t.MissingBytes, t.TotalBytes, s.ScaleBytes, t.LoadFactor)
+		t.Score = Score(missing, total, s.ScaleBytes, factor)
 	}
 	return spread
+}
+
+// closureBytes is the closure's total NAR size in the catalog.
+func closureBytes(c closure.Closure) uint64 {
+	var n uint64
+	for _, p := range c.Paths {
+		n += p.NarSize
+	}
+	return n
 }
 
 // Score maps a node's missing bytes to 0..MaxScore:

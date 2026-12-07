@@ -58,8 +58,8 @@ Box 3, cache-aware scheduling. Build items:
 - [x] A second kube-scheduler Deployment with a KubeSchedulerConfiguration
       profile named k3snix, the extender URL, weight, timeout, and RBAC; pods
       opt in with `schedulerName: k3snix`
-- [x] Fallback semantics: an agent timeout or error scores 0 and never blocks
-      the queue, and extender failure leaves default scheduling
+- [x] Fallback semantics: an agent timeout, error or unusable reply scores
+      the node as cold (0 under held share) and never blocks the queue, and extender failure leaves default scheduling
 - [x] Score and decision-latency traces logged per scheduling cycle
 - [x] Resource fit stays in the loop so cache attraction does not overload the
       warm node
@@ -74,7 +74,8 @@ a node loses only the bytes it misses against the scale: a cold node missing
 spreading plugins to decide. The load factor follows LRScheduler's dynamic
 weight: it is `-loaded-factor` (0.25) when the node's CPU use is at least
 `-high-cpu` (0.6) or the spread of CPU use across the candidates is at least
-`-high-spread` (0.16), and 1 otherwise. Only CPU use sets the factor;
+`-high-spread` (0.16, at most 0.5, the largest spread of values in
+[0, 1]), and 1 otherwise. Only CPU use sets the factor;
 memory use is reported and traced but not scored. Agents sample CPU and memory use from
 `/proc` and report them in `missing_bytes` replies; a node that reports none
 counts as unloaded. The scale and factor are starting points, to be tuned

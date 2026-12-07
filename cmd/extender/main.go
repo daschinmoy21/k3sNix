@@ -29,8 +29,13 @@ func main() {
 	if !(*loaded >= 0 && *loaded <= 1) {
 		log.Fatalf("-loaded-factor %v: want a value in [0, 1]", *loaded)
 	}
-	if !(*highCPU > 0 && *highCPU <= 1) || !(*highStd > 0 && *highStd <= 1) {
-		log.Fatalf("-high-cpu %v, -high-spread %v: want values in (0, 1]", *highCPU, *highStd)
+	if !(*highCPU > 0 && *highCPU <= 1) {
+		log.Fatalf("-high-cpu %v: want a value in (0, 1]", *highCPU)
+	}
+	// The std dev of values in [0, 1] is at most 0.5, so a larger threshold
+	// would silently never fire.
+	if !(*highStd > 0 && *highStd <= 0.5) {
+		log.Fatalf("-high-spread %v: want a value in (0, 0.5]", *highStd)
 	}
 	cat, err := closure.LoadCatalog(*catalog)
 	if err != nil {
