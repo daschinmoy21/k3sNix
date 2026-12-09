@@ -369,7 +369,8 @@ func (s *Server) fetchCoalesced(ctx context.Context, p closure.Path, byPath map[
 // validHaves moves paths the store listing shows but Nix does not count as
 // valid back to missing, so they are fetched again. The listing only sees
 // a directory, which a collection that has invalidated the path, or an
-// import that crashed, can leave behind.
+// import that crashed, can leave behind. It first realises them, so a
+// collection already running keeps the valid ones (#81).
 func (s *Server) validHaves(c closure.Closure, m closure.Missing) (closure.Missing, error) {
 	nm, ok := s.Materializer.(NixMaterializer)
 	if !ok || m.HavePaths == 0 {
@@ -385,7 +386,7 @@ func (s *Server) validHaves(c closure.Closure, m closure.Missing) (closure.Missi
 			have = append(have, p.Path)
 		}
 	}
-	invalid, err := nm.invalid(have)
+	invalid, err := nm.protectedInvalid(have)
 	if err != nil || len(invalid) == 0 {
 		return m, err
 	}

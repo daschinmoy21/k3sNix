@@ -137,7 +137,10 @@ the fetch the agent links `-gcroots-dir/<pod uid>` to the closure root and
 removes the link once the pod's directory leaves `-kubelet-pods-dir`. On a
 `-materialize=dir` store `POST /v1/gc` deletes every catalog path no root
 needs; on a Nix node the roots sit under `/nix/var/nix/gcroots` and
-`nix-collect-garbage` honours them. The k3d smoke covers containerd; the VM
+`nix-collect-garbage` honours them. A fetch first realises the paths the node
+already has, which registers them as temporary roots, so a collection that is
+already running keeps them too, and any it deleted first are fetched again
+(#81). The k3d smoke covers containerd; the VM
 tests `nix build .#tests.hoststore-docker` and `.#tests.hoststore-containerd`
 run the same hello and coreutils pods on a `nixosModules.node` K3s server with
 each runtime, and check the read-only store and the GC roots on both.

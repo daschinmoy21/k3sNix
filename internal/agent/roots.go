@@ -63,9 +63,10 @@ const holdPrefix = ".fetch-"
 // in RootsDir with a link per path, written before any import starts.
 // nix-collect-garbage reads its roots afresh on every run and skips a link
 // whose target is not valid yet, so each path is kept from the moment its
-// import makes it valid; a collection already running keeps it through the
-// import's temporary root. The caller removes the directory once the pod's
-// root holds the closure.
+// import makes it valid. A collection already running keeps an imported path
+// through the import's temporary root, and a path the store already had
+// through the one validHaves registers before checking it (#81). The caller
+// removes the directory once the pod's root holds the closure.
 func (s *Server) holdPaths(c closure.Closure) (string, error) {
 	if err := os.MkdirAll(s.RootsDir, 0o755); err != nil {
 		return "", err
