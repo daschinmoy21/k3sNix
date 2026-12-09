@@ -32,6 +32,16 @@ const RootAnnotation = "k3snix.io/root"
 // (extenderv1.MaxExtenderPriority).
 const MaxScore = 10
 
+// Defaults for the load-aware, byte-aware score. The load thresholds are
+// LRScheduler's h_CPU and h_STD (docs/evaluation.md); the scale and the
+// loaded factor are starting points to tune from the Week 5 runs.
+const (
+	DefaultScaleBytes   = 256 << 20
+	DefaultHighCPU      = 0.6
+	DefaultHighSpread   = 0.16
+	DefaultLoadedFactor = 0.25
+)
+
 const (
 	defaultAgentTimeout = 500 * time.Millisecond
 	maxRequestBytes     = 32 << 20 // node objects for a large cluster
@@ -52,6 +62,24 @@ type Server struct {
 	// not answer in time scores 0; the cycle never waits longer than this.
 	AgentTimeout time.Duration
 
+	// ScaleBytes makes the score byte-aware: a node scores
+	// MaxScore × (1 − missing ÷ max(closure bytes, ScaleBytes)). For a
+	// closure of ScaleBytes or more that is the share of the closure the
+	// node holds. Below it a node is docked only by the bytes it misses
+	// against ScaleBytes, so a small fetch costs little and the cache stops
+	// outweighing the balance plugins. Zero scores the held share alone.
+	ScaleBytes uint64
+
+	// Load awareness, after LRScheduler's dynamic weight. A node's score is
+	// multiplied by LoadedFactor when its CPU use is at least HighCPU, and
+	// every node's is when the standard deviation of CPU use across the
+	// candidates is at least HighSpread: a hot or unbalanced cluster leaves
+	// placement to the balance plugins. A node whose agent reports no load
+	// (an older agent, or one not yet sampled) counts as unloaded.
+	HighCPU      float64
+	HighSpread   float64
+	LoadedFactor float64
+
 	Client *http.Client
 	Log    *log.Logger
 
@@ -68,6 +96,10 @@ func New(cat *closure.Catalog) *Server {
 		Catalog:      cat,
 		AgentURL:     "http://{ip}:9860",
 		AgentTimeout: defaultAgentTimeout,
+		ScaleBytes:   DefaultScaleBytes,
+		HighCPU:      DefaultHighCPU,
+		HighSpread:   DefaultHighSpread,
+		LoadedFactor: DefaultLoadedFactor,
 		Client:       &http.Client{},
 		Log:          log.New(os.Stderr, "k3snix-extender ", log.LstdFlags),
 	}
@@ -152,11 +184,14 @@ func candidates(args Args) ([]candidate, error) {
 
 // NodeTrace records how one node was scored in a cycle.
 type NodeTrace struct {
-	Node         string `json:"node"`
-	MissingBytes uint64 `json:"missing_bytes"`
-	TotalBytes   uint64 `json:"total_bytes"`
-	Score        int64  `json:"score"`
-	Error        string `json:"error,omitempty"`
+	Node         string   `json:"node"`
+	MissingBytes uint64   `json:"missing_bytes"`
+	TotalBytes   uint64   `json:"total_bytes"`
+	CPUUtil      *float64 `json:"cpu_util,omitempty"`
+	MemoryUtil   *float64 `json:"mem_util,omitempty"`
+	LoadFactor   *float64 `json:"load_factor,omitempty"` // absent when the cycle was skipped
+	Score        int64    `json:"score"`
+	Error        string   `json:"error,omitempty"`
 }
 
 // Trace is the line logged for every prioritize call.
@@ -166,15 +201,17 @@ type Trace struct {
 	Closure   string      `json:"closure,omitempty"`
 	Label     string      `json:"label,omitempty"`
 	Skipped   string      `json:"skipped,omitempty"`
+	CPUSpread float64     `json:"cpu_spread"` // std dev of CPU use over the nodes that reported it
 	LatencyMS float64     `json:"latency_ms"`
 	Nodes     []NodeTrace `json:"nodes"`
 }
 
-// handlePrioritize scores every candidate 0 to MaxScore by the share of the
-// pod's closure bytes the node already holds. A pod without a known
-// closure, and a node whose agent fails or times out, scores 0: the
-// extender never fails the cycle and never blocks it longer than
-// AgentTimeout.
+// handlePrioritize scores every candidate 0 to MaxScore by the closure
+// bytes the node already holds (see Score). A pod without a known closure
+// scores 0 everywhere. A node whose agent fails, times out or sends an
+// unusable reply scores as a cold node, so an unhealthy agent neither
+// attracts nor repels pods: the extender never fails the cycle and never
+// blocks it longer than AgentTimeout.
 func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	args, ok := decodeArgs(w, r)
@@ -207,7 +244,7 @@ func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if tr.Skipped == "" {
-		s.scoreAll(r.Context(), c, tr.Closure, nodes, tr.Nodes)
+		tr.CPUSpread = s.scoreAll(r.Context(), c, tr.Closure, nodes, tr.Nodes)
 	}
 
 	out := make([]HostPriority, len(tr.Nodes))
@@ -232,8 +269,9 @@ func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-// scoreAll asks every node's agent in parallel and fills in traces.
-func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nodes []candidate, traces []NodeTrace) {
+// scoreAll asks every node's agent in parallel, fills in traces, and
+// returns the spread of CPU use across the nodes that reported it.
+func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nodes []candidate, traces []NodeTrace) float64 {
 	timeout := s.AgentTimeout
 	if timeout <= 0 {
 		timeout = defaultAgentTimeout
@@ -252,25 +290,90 @@ func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nod
 				return
 			}
 			t.MissingBytes, t.TotalBytes = m.Bytes, m.TotalBytes
-			t.Score = Score(m.Bytes, m.TotalBytes)
+			t.CPUUtil, t.MemoryUtil = m.CPUUtil, m.MemoryUtil
 		}()
 	}
 	wg.Wait()
+
+	var cpus []float64
+	for _, t := range traces {
+		if t.Error == "" && t.CPUUtil != nil {
+			cpus = append(cpus, *t.CPUUtil)
+		}
+	}
+	spread := stddev(cpus)
+	size := closureBytes(c)
+	for i := range traces {
+		t := &traces[i]
+		factor := 1.0
+		if spread >= s.HighSpread || (t.Error == "" && t.CPUUtil != nil && *t.CPUUtil >= s.HighCPU) {
+			factor = s.LoadedFactor
+		}
+		t.LoadFactor = &factor
+		missing, total := t.MissingBytes, t.TotalBytes
+		if t.Error != "" || total == 0 || missing > total {
+			// Nothing usable is known about this node, so score it as one
+			// that holds none of the closure. Scoring it 0 would penalise it
+			// against cold nodes, which score near MaxScore for a closure
+			// below ScaleBytes.
+			missing, total = size, size
+		}
+		t.Score = Score(missing, total, s.ScaleBytes, factor)
+	}
+	return spread
 }
 
-// Score maps missing bytes to 0..MaxScore: the share of the closure's bytes
-// the node already holds, rounded. An empty closure scores 0.
-func Score(missing, total uint64) int64 {
+// closureBytes is the closure's total NAR size in the catalog.
+func closureBytes(c closure.Closure) uint64 {
+	var n uint64
+	for _, p := range c.Paths {
+		n += p.NarSize
+	}
+	return n
+}
+
+// Score maps a node's missing bytes to 0..MaxScore:
+// MaxScore × (1 − missing ÷ max(total, scale)) × loadFactor, rounded. With a
+// scale of 0, or a closure of at least scale bytes, the base is the share of
+// the closure the node holds. An empty closure scores 0.
+func Score(missing, total, scale uint64, loadFactor float64) int64 {
 	if total == 0 || missing > total {
 		return 0
 	}
-	return int64(math.Round(MaxScore * float64(total-missing) / float64(total)))
+	denom := max(total, scale)
+	base := MaxScore * (1 - float64(missing)/float64(denom))
+	// Clamped so no load factor (above 1, negative, NaN) leaves the
+	// extender API's 0..MaxScore range.
+	v := math.Round(base * loadFactor)
+	if !(v > 0) {
+		return 0
+	}
+	return int64(min(v, MaxScore))
+}
+
+// stddev is the population standard deviation; 0 for fewer than two values.
+func stddev(xs []float64) float64 {
+	if len(xs) < 2 {
+		return 0
+	}
+	var mean float64
+	for _, x := range xs {
+		mean += x
+	}
+	mean /= float64(len(xs))
+	var v float64
+	for _, x := range xs {
+		v += (x - mean) * (x - mean)
+	}
+	return math.Sqrt(v / float64(len(xs)))
 }
 
 // missingReply is the subset of the agent's /v1/missing_bytes reply used.
 type missingReply struct {
-	Bytes      uint64 `json:"bytes"`
-	TotalBytes uint64 `json:"total_bytes"`
+	Bytes      uint64   `json:"bytes"`
+	TotalBytes uint64   `json:"total_bytes"`
+	CPUUtil    *float64 `json:"cpu_util"`
+	MemoryUtil *float64 `json:"mem_util"`
 }
 
 var errUnknownClosure = errors.New("agent does not know the closure")

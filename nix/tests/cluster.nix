@@ -178,9 +178,19 @@ pkgs.testers.runNixOSTest {
         server.wait_until_succeeds("kubectl -n k3snix get serviceaccount default")
         for cm in ["k3snix-catalog", "k3snix-scheduler-catalog"]:
             kubectl(f"-n k3snix create configmap {cm} --from-file=/catalog")
-        apply(server.succeed("cat /etc/k3snix/agent.yaml").replace(
-            "http://k3snix-origin.k3snix.svc.cluster.local:9877", f"http://{origin_ip}:9877"))
-        apply(server.succeed("cat /etc/k3snix/extender.yaml").replace("image: k3snix:dev", "image: k3snix:nix"))
+        # No load reports (-load-interval=0): booting VMs on a CI runner pass
+        # -high-cpu, which would scale the warm node's score down. These
+        # checks are about bytes; load scaling has unit tests.
+        agent = server.succeed("cat /etc/k3snix/agent.yaml")
+        assert "- -peer-port=9860\n" in agent, "agent args changed"
+        apply(agent.replace("http://k3snix-origin.k3snix.svc.cluster.local:9877", f"http://{origin_ip}:9877")
+              .replace("- -peer-port=9860\n", "- -peer-port=9860\n            - -load-interval=0\n"))
+        # Held-share scoring (-scale-bytes=0): the pinned closures are far
+        # below the default byte scale, which would score every node about 10.
+        extender = server.succeed("cat /etc/k3snix/extender.yaml")
+        assert "- -agent-timeout=500ms\n" in extender, "extender args changed"
+        apply(extender.replace("image: k3snix:dev", "image: k3snix:nix")
+              .replace("- -agent-timeout=500ms\n", "- -agent-timeout=500ms\n            - -scale-bytes=0\n"))
         apply(re.sub(r"image: registry.k8s.io/kube-scheduler:\S+", "image: registry.k8s.io/kube-scheduler:v1.36.4",
                      server.succeed("cat /etc/k3snix/scheduler.yaml")))
         for what in ["-n kube-system deployment/coredns", "-n k3snix ds/k3snix-agent",
@@ -244,8 +254,6 @@ pkgs.testers.runNixOSTest {
         assert r["fetched_bytes"] > 0 and r["origin_bytes"] == r["fetched_bytes"] and r["peer_bytes"] == 0, r
 
     with subtest("k3snix arm: a closure only one worker holds is placed there"):
-        # shortcut: needs the extender's pure byte score; once #74 lands, add
-        # -scale-bytes=0 to its args or every node scores 10 for this tiny closure.
         r = json.loads(workers[warm].succeed(
             "curl -sSf -X POST http://127.0.0.1:9860/v1/fetch -d '{\"label\":\"unrelated-b\"}'"))
         assert r["fetched_bytes"] > 0, r
