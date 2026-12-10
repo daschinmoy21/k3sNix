@@ -16,6 +16,8 @@
   config,
   lib,
   pkgs,
+  # nix/images.nix, passed by the flake's nixosModules.node.
+  k3snixImages,
   ...
 }:
 let
@@ -29,6 +31,18 @@ let
 
   registryPort =
     if cfg.registry == null then null else lib.toInt (lib.last (lib.splitString ":" cfg.registry));
+
+  # Every baseline image, fine and coarse, for every pinned closure, pushed
+  # as k3snix-oci/<label>:<granularity>.
+  images = lib.concatLists (
+    lib.mapAttrsToList (
+      granularity: byLabel:
+      lib.mapAttrsToList (label: archive: {
+        inherit archive;
+        ref = "k3snix-oci/${label}:${granularity}";
+      }) byLabel
+    ) k3snixImages
+  );
 in
 {
   options.k3snix.node = {
@@ -108,6 +122,15 @@ in
         OCI images. Both runtimes are told to pull from it over HTTP.
       '';
     };
+
+    serveRegistry = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Run the registry on this node, at `registry` (its host must be
+        nodeIP), and push every image of nix/images.nix into it.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -119,6 +142,10 @@ in
       {
         assertion = cfg.registry == null || builtins.match "[^:/]+:[0-9]+" cfg.registry != null;
         message = "k3snix.node.registry must be host:port, got ${toString cfg.registry}";
+      }
+      {
+        assertion = cfg.serveRegistry -> cfg.registry == "${cfg.nodeIP}:${toString registryPort}";
+        message = "k3snix.node.serveRegistry: registry must be nodeIP:port";
       }
     ];
 
@@ -181,6 +208,36 @@ in
             mirrors.${cfg.registry}.endpoint = [ "http://${cfg.registry}" ];
           };
         };
+
+    # The registry listens on the private address alone. enableDelete lets
+    # the harness reset it between runs (#60).
+    services.dockerRegistry = lib.mkIf cfg.serveRegistry {
+      enable = true;
+      listenAddress = cfg.nodeIP;
+      port = registryPort;
+      enableDelete = true;
+    };
+
+    # Pushes the images from their Nix-built archives on every boot; skopeo
+    # skips blobs the registry already has.
+    systemd.services.k3snix-registry-push = lib.mkIf cfg.serveRegistry {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "docker-registry.service" ];
+      requires = [ "docker-registry.service" ];
+      serviceConfig.Type = "oneshot";
+      serviceConfig.RemainAfterExit = true;
+      path = [
+        pkgs.skopeo
+        pkgs.curl
+      ];
+      script = ''
+        curl -sf --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null http://${cfg.registry}/v2/
+        ${lib.concatMapStrings (i: ''
+          skopeo --insecure-policy copy -q --dest-tls-verify=false \
+            docker-archive:${i.archive} docker://${cfg.registry}/${i.ref}
+        '') images}
+      '';
+    };
 
     # Host-store arms: the agent registers fetched paths through the nix
     # daemon and keeps one root per pod here (-gcroots-dir), so

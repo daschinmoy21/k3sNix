@@ -37,6 +37,8 @@ let
     system.stateVersion = lib.trivial.release;
   };
 
+  ip = v: if v.role == "server" then "10.0.0.10" else "10.0.0.11";
+
   evalNode =
     v:
     (lib.nixosSystem {
@@ -50,9 +52,11 @@ let
             enable = true;
             inherit (v) arm runtime role;
             privateInterface = "eth1";
-            nodeIP = "10.0.0.11";
+            nodeIP = ip v;
             tokenFile = "/run/keys/k3s-token";
             registry = "10.0.0.10:5000";
+            # The server hosts the registry.
+            serveRegistry = v.role == "server";
             serverAddr = lib.optionalString (v.role == "agent") "https://10.0.0.10:6443";
           };
         }
@@ -79,7 +83,11 @@ let
         (expect (lib.hasInfix "k3snix.io/arm=${v.arm}" exec) "arm label missing")
         (expect (lib.hasInfix "k3snix.io/runtime=${v.runtime}" exec) "runtime label missing")
         (expect (lib.hasInfix "--flannel-iface=eth1" exec) "flannel is not on the private interface")
-        (expect (lib.hasInfix "--node-ip=10.0.0.11" exec) "node IP is not the private address")
+        (expect (lib.hasInfix "--node-ip=${ip v}" exec) "node IP is not the private address")
+        (expect (
+          c.services.dockerRegistry.enable == (v.role == "server")
+          && (v.role != "server" || c.services.dockerRegistry.listenAddress == ip v)
+        ) "registry not served by the server alone, on its private address")
         (expect (
           c.virtualisation.docker.enable == (v.runtime == "docker")
         ) "docker enabled on the wrong runtime")
