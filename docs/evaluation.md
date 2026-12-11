@@ -127,7 +127,7 @@ churn pod gets `ω2 = 0.5`: the layer score adds at most 50 to `S_k8s`.
 share-a and share-b (about 13 and 18 MB compressed) reach `ω1` only on a node
 that already holds most of their layers. This follows the paper's rule, and
 the report states it. An incompressible churn payload would change it for
-every arm (#58, #64).
+every arm (#64).
 
 ## Workloads and images
 
