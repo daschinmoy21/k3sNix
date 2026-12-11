@@ -78,8 +78,16 @@ placement rules, not a load-blind rule against a load-aware one.
 
 ## LRScheduler baseline
 
-No source code is published, so it is reimplemented from the paper
-(arXiv 2506.03694, MSN 2024) as a scheduling-framework Score plugin in a
+The authors published their code
+([pwtttttt/Layer-Scheduler](https://github.com/pwtttttt/Layer-Scheduler)), but
+it can't be used as it stands. It has no license, so it can't be copied or
+forked into this repo. It targets the Kubernetes 1.23 scheduling framework,
+whose plugin interface and config version K3s 1.36 no longer has. It reads
+each node's images through the Docker daemon on port 2375, so it can't run on
+containerd. Its registry host and a cache file path are also hard-coded. So
+LRScheduler is reimplemented from the paper (arXiv 2506.03694, MSN 2024),
+following the authors' code wherever the paper leaves a detail open, as a
+scheduling-framework Score plugin in a
 separate Go module (`baselines/lrscheduler/`). The main module keeps zero
 Kubernetes dependencies. An extender cannot reproduce the score faithfully
 because extender scores are capped at 10 and rescaled.
@@ -104,9 +112,19 @@ kube-scheduler ignores `--kubeconfig`, so it runs as a pod, like
 `ω · S_layer / 2`, because a score may be at most 100, so that weight ×
 score is `ω · S_layer`.
 
-Deviations from the paper are recorded next to the code: K3s instead of
-Kubernetes 1.23, containerd as well as Docker, and any detail the paper leaves
-open. The main ones:
+Where the paper is silent, the plugin does what the authors' code does:
+
+- `h_size` is 10 MiB, compared against the held bytes in whole MiB rounded
+  down, so a node needs at least 11 MiB of the image.
+- Layer sizes are the compressed sizes in the registry's manifests.
+- `S_CPU` and `S_STD` count the request of the pod being scheduled as well as
+  the node's pods.
+- Only the pod's containers' images count, not its init containers'.
+- The score is rounded down twice: `⌊ω · ⌊S_layer / 2⌋⌋`.
+
+Deviations from the paper and the authors' code are recorded next to the
+code. They are K3s instead of Kubernetes 1.23, containerd as well as Docker,
+and the following:
 
 - A node's layers come from the images the kubelet reports in the node's
   status, not from each node's Docker API on port 2375. The kubelet reports
@@ -115,10 +133,12 @@ open. The main ones:
   a just-pulled image counts up to about 40 s late: in a pod burst, pods
   scored in that window see no layers on the node that pulled first, and
   spread as with the default scheduler.
-- `h_size` is read as 10 MB. The paper gives no unit.
-- Layer sizes are the compressed sizes in the registry's manifests.
-- `S_CPU` and `S_STD` use what the node's pods request, without the pod
-  being scheduled.
+- The node's requested share is what the scheduler holds for it, including
+  assumed and pending pods. The authors' code asks the API server for the
+  node's Running pods on every Score call.
+- A layer shared by two of the pod's containers counts once; the authors'
+  code counts it once per container.
+- The layer cache stays in memory instead of the authors' `cache.json`.
 
 Consequence for the pinned workloads: `D` counts compressed bytes, and the
 churn images are about 8 MB of zero-filled payload, which compresses to about

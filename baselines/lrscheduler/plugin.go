@@ -10,6 +10,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	resourcehelper "k8s.io/component-helpers/resource"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 )
@@ -67,8 +68,15 @@ func (p *Plugin) Name() string { return Name }
 // counts the new image's layers; the baseline images are pushed once per
 // build and the registry is reset between runs (#60).
 //
-// Deviation: S_CPU and S_STD use the resources the node's pods request,
-// without the pod being scheduled; the paper does not say whether it counts.
+// S_CPU and S_STD count the pod being scheduled, as the authors' code does;
+// the paper does not say. Deviation: the node's own share is what the
+// scheduler holds as requested on it, assumed and pending pods included,
+// where the authors' code lists the node's Running pods from the API server
+// on every Score call.
+//
+// Only the pod's containers' images count, as in the authors' code, not
+// its init containers'. Deviation: a layer two containers share counts once;
+// the authors' code counts it once per container.
 func (p *Plugin) Score(_ context.Context, _ fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) (int64, *fwk.Status) {
 	node := nodeInfo.Node()
 	if node == nil {
@@ -82,9 +90,8 @@ func (p *Plugin) Score(_ context.Context, _ fwk.CycleState, pod *v1.Pod, nodeInf
 			}
 		}
 	}
-	// The pod's layers: every image the kubelet pulls for it, init
-	// containers' included, each layer once.
-	containers := append(append([]v1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
+	// The pod's layers: its containers' images, each layer once.
+	containers := pod.Spec.Containers
 	var layers []Layer
 	seen := map[string]bool{}
 	for _, c := range containers {
@@ -109,8 +116,11 @@ func (p *Plugin) Score(_ context.Context, _ fwk.CycleState, pod *v1.Pod, nodeInf
 	}
 	s, local := LayerScore(layers, held)
 	req, alloc := nodeInfo.GetRequested(), nodeInfo.GetAllocatable()
-	w := Weight(local, share(req.GetMilliCPU(), alloc.GetMilliCPU()), share(req.GetMemory(), alloc.GetMemory()))
-	return int64(math.Round(w * s / W1)), nil
+	podReq := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
+	cpu := share(req.GetMilliCPU()+podReq.Cpu().MilliValue(), alloc.GetMilliCPU())
+	mem := share(req.GetMemory()+podReq.Memory().Value(), alloc.GetMemory())
+	// Rounded down twice, as the authors' code does.
+	return int64(Weight(local, cpu, mem) * math.Trunc(s/W1)), nil
 }
 
 func (p *Plugin) ScoreExtensions() fwk.ScoreExtensions { return nil }

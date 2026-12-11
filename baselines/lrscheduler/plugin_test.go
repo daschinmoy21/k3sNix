@@ -61,13 +61,26 @@ func TestScoreWeighsTheLayerShareByTheNodesLoad(t *testing.T) {
 		}
 	}
 
-	// The kubelet pulls init containers' images too, so their layers count.
+	// The pod's own request counts: 2 of 4 CPUs are requested, and the pod
+	// asks for 1 more, so S_CPU is 0.75 and ω is ω2. Without it, S_CPU
+	// would be 0.5 and the score 100.
+	bigPod := &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{
+		Image: fine,
+		Resources: v1.ResourceRequirements{Requests: v1.ResourceList{
+			v1.ResourceCPU: resource.MustParse("1"),
+		}},
+	}}}}
+	if got, st := p.Score(context.Background(), nil, bigPod, node("2", fine)); !st.IsSuccess() || got != 25 {
+		t.Errorf("pod's own request: Score = %d, %v; want 25", got, st)
+	}
+
+	// Only the containers' images count, as in the authors' code.
 	initPod := &v1.Pod{Spec: v1.PodSpec{
 		InitContainers: []v1.Container{{Image: fine}},
 		Containers:     []v1.Container{{Image: "docker.io/library/busybox:1"}},
 	}}
-	if got, st := p.Score(context.Background(), nil, initPod, node("1", fine)); !st.IsSuccess() || got != 100 {
-		t.Errorf("init container's image: Score = %d, %v; want 100", got, st)
+	if got, st := p.Score(context.Background(), nil, initPod, node("1", fine)); !st.IsSuccess() || got != 0 {
+		t.Errorf("init container's image: Score = %d, %v; want 0", got, st)
 	}
 }
 

@@ -13,18 +13,20 @@ func TestLayerScoreIsTheShareOfImageBytesTheNodeHolds(t *testing.T) {
 }
 
 func TestWeightIsHighOnlyForALightBalancedNodeHoldingEnoughBytes(t *testing.T) {
-	const mb = 1000 * 1000
 	for _, c := range []struct {
 		name     string
 		local    int64
 		cpu, mem float64
 		want     float64
 	}{
-		{"light, balanced, 20 MB held", 20 * mb, 0.3, 0.5, 2},
-		{"exactly h_size held", 10 * mb, 0.3, 0.5, 0.5},
-		{"CPU at h_CPU", 20 * mb, 0.6, 0.6, 0.5},
-		{"CPU and memory 0.4 apart", 20 * mb, 0.1, 0.5, 0.5},
-		{"nothing requested yet", 20 * mb, 0, 0, 2},
+		{"light, balanced, 20 MiB held", 20 * MiB, 0.3, 0.5, 2},
+		{"exactly h_size held", 10 * MiB, 0.3, 0.5, 0.5},
+		// The authors' code rounds the held MiB down before comparing.
+		{"10.9 MiB held", 10*MiB + 9*MiB/10, 0.3, 0.5, 0.5},
+		{"11 MiB held", 11 * MiB, 0.3, 0.5, 2},
+		{"CPU at h_CPU", 20 * MiB, 0.6, 0.6, 0.5},
+		{"CPU and memory 0.4 apart", 20 * MiB, 0.1, 0.5, 0.5},
+		{"nothing requested yet", 20 * MiB, 0, 0, 2},
 	} {
 		if got := Weight(c.local, c.cpu, c.mem); got != c.want {
 			t.Errorf("%s: Weight = %v, want %v (paper Eq. 13, Algorithm 1)", c.name, got, c.want)
