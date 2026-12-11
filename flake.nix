@@ -248,7 +248,12 @@
 
       # The node configuration every benchmark cluster shares, one variant
       # per arm and runtime (nix/node.nix, docs/evaluation.md).
-      nixosModules.node = ./nix/node.nix;
+      # The images come from this flake's nixpkgs, as the catalog's closures
+      # do, whatever nixpkgs a cluster builds its nodes from.
+      nixosModules.node = {
+        imports = [ ./nix/node.nix ];
+        _module.args.k3snixImages = ociImages;
+      };
 
       nixosModules.k3s-with-snapshotter =
         { lib, ... }:

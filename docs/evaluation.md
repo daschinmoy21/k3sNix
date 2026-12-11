@@ -108,6 +108,13 @@ granularities:
   (up to its layer limit). This is the strongest case for LRScheduler.
 - **coarse**: a single-layer image, like a typical Dockerfile build.
 
+Both are `nix/images.nix`, `.#ociImages.<granularity>.<label>`. Besides the
+store paths, each image has one customisation layer, which is identical in
+every image. The server serves them from an in-cluster registry
+(`k3snix.node.serveRegistry`): `docker-registry` on its private address,
+which `k3snix-registry-push` fills with `k3snix-oci/<label>:<granularity>`
+for every closure at boot.
+
 Granularity is a crossover axis: k3snix's placement advantage over LRScheduler
 is expected to be small on fine images and larger on coarse ones.
 
@@ -130,7 +137,7 @@ Rules:
   imports it with its own hardware module and sets `k3snix.node`: `arm`,
   `runtime`, `role`, `serverAddr`, `tokenFile`, `privateInterface`,
   `nodeIP` (its address on `privateInterface`) and, for the OCI arms,
-  `registry`. Every variant:
+  `registry`, plus `serveRegistry` on the server. Every variant:
 
   - runs the same K3s, with traefik and servicelb disabled on every arm,
     and labels the node `k3snix.io/arm` and `k3snix.io/runtime`;
@@ -186,8 +193,10 @@ between nodes, runtime, arm, image granularity, scenario, and the git commit.
   `.#tests.cluster-docker`: one server and three workers from
   `nixosModules.node`, the agent, extender and second scheduler from
   `deploy/`, and extender placement, peer-first fetch and GC roots checked by
-  counters and the extender trace. `vanilla` and `lrscheduler` join once
-  their images and registry exist (#56, #57).
+  counters and the extender trace. The same test checks the registry: it
+  holds every closure at both granularities, and a worker pulls and runs
+  both over plain HTTP. `vanilla` and `lrscheduler` join once LRScheduler
+  exists (#56).
 
   On NixOS nodes the pinned hello and coreutils closures are almost all in
   every node's system closure already (a cold node misses 280 KB of hello's

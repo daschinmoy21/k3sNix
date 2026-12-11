@@ -14,6 +14,8 @@
 #   - a default-hoststore pod on a cold worker fetches hello from the warm
 #     peer, not the origin
 #   - hello and coreutils run under both arms from a read-only store
+#   - the server's registry holds the fine and coarse image of every pinned
+#     closure, and a worker pulls and runs both over plain HTTP (#57)
 #   - every pod holds a root, the hello pods' roots keep hello through
 #     nix-collect-garbage, and deleting those pods lets it collect hello.
 #     Only hello tests the roots: every node's system closure roots
@@ -68,6 +70,9 @@ let
         serverAddr = lib.optionalString (
           role == "agent"
         ) "https://${nodes.server.networking.primaryIPAddress}:6443";
+        # The baseline images, served by the server.
+        registry = "${nodes.server.networking.primaryIPAddress}:5000";
+        serveRegistry = role == "server";
       };
       services.k3s.extraFlags = lib.optionals (role == "server") [
         "--disable local-storage,metrics-server"
@@ -327,5 +332,29 @@ pkgs.testers.runNixOSTest {
         for w in workers.values():
             w.succeed("nix-collect-garbage")
             w.fail(f"test -e {hello_root}")
+
+    registry = f"{ips['server']}:5000"
+    with subtest("the registry holds every closure's fine and coarse image"):
+        server.wait_for_unit("k3snix-registry-push.service")
+        repos = json.loads(server.succeed(f"curl -sSf http://{registry}/v2/_catalog"))["repositories"]
+        assert sorted(repos) == sorted(f"k3snix-oci/{l}" for l in manifests), repos
+        accept = "application/vnd.docker.distribution.manifest.v2+json"
+        for label, m in manifests.items():
+            for g, want in [("fine", len(m["paths"]) + 1), ("coarse", 2)]:
+                got = json.loads(server.succeed(
+                    f"curl -sSf -H 'Accept: {accept}' http://{registry}/v2/k3snix-oci/{label}/manifests/{g}"))
+                # One layer per store path, or all in one, plus the
+                # customisation layer.
+                assert len(got["layers"]) == want, (label, g, len(got["layers"]), want)
+
+    with subtest(f"a worker pulls both granularities over HTTP on {runtime} and runs them"):
+        for g in ["fine", "coarse"]:
+            apply("apiVersion: v1\nkind: Pod\nmetadata:\n"
+                  f"  name: oci-{g}\nspec:\n  restartPolicy: Never\n"
+                  f"  nodeSelector:\n    kubernetes.io/hostname: {cold}\n  containers:\n"
+                  f"    - name: app\n      image: {registry}/k3snix-oci/share-a:{g}\n"
+                  f'      command: ["{hello_root}/bin/hello"]\n')
+            wait_phase(f"oci-{g}")
+            assert kubectl(f"logs oci-{g}").strip() == "Hello, world!"
   '';
 }
