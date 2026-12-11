@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -482,6 +484,108 @@ func TestFetchReimportsAPathNixDoesNotCountAsValid(t *testing.T) {
 		t.Fatalf("fetch %+v: want libc imported again, not counted as a local hit", r)
 	}
 	f.assertSameNARs(t, storeDir)
+}
+
+// A collection already running when a fetch starts must not delete a path
+// the fetch counted as present (#81). The store holds only garbage; once the
+// collection is deleting, protectedInvalid sees part of it as valid, and all
+// of that must still be valid when the collection ends. Without registering
+// temporary roots first, those paths are deleted after the check.
+func TestRunningCollectionKeepsPathsCountedValid(t *testing.T) {
+	if _, err := exec.LookPath("nix-store"); err != nil {
+		t.Skip("nix-store not on PATH")
+	}
+	root := t.TempDir()
+	t.Cleanup(func() { chmodTree(root) })
+	files := t.TempDir()
+	args := []string{"--store", root, "--add"}
+	for i := range 2000 {
+		f := filepath.Join(files, fmt.Sprintf("f%d", i))
+		mustFile(t, f, []byte(fmt.Sprint(i)))
+		args = append(args, f)
+	}
+	out, err := exec.Command("nix-store", args...).Output()
+	if err != nil {
+		t.Fatal(cmdError("nix-store --add", err))
+	}
+	paths := strings.Fields(string(out))
+	have := paths[:300]
+
+	gc := exec.Command("nix-store", "--store", root, "--gc")
+	stderr, err := gc.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deleting, read := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(read)
+		var seen bool
+		for sc := bufio.NewScanner(stderr); sc.Scan(); {
+			if !seen && strings.HasPrefix(sc.Text(), "deleting") {
+				seen = true
+				close(deleting)
+			}
+		}
+	}()
+	select {
+	case <-deleting:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the collection never started deleting")
+	}
+	nm := NixMaterializer{To: root}
+	invalid, err := nm.protectedInvalid(have)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-read
+	if err := gc.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var counted []string
+	for _, p := range have {
+		if !invalid[filepath.Base(p)] {
+			counted = append(counted, p)
+		}
+	}
+	t.Logf("%d of %d paths valid when checked", len(counted), len(have))
+	if len(counted) == 0 {
+		return
+	}
+	lost, err := nm.invalid(counted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lost) > 0 {
+		t.Fatalf("%d of %d paths counted valid were deleted by the running collection", len(lost), len(counted))
+	}
+}
+
+// A path that is already gone makes nix-store --realise fail for every
+// path; it must be reported invalid, to be fetched, not fail the fetch.
+func TestProtectedInvalidDropsAGonePath(t *testing.T) {
+	if _, err := exec.LookPath("nix-store"); err != nil {
+		t.Skip("nix-store not on PATH")
+	}
+	root := t.TempDir()
+	t.Cleanup(func() { chmodTree(root) })
+	f := filepath.Join(t.TempDir(), "kept")
+	mustFile(t, f, []byte("kept"))
+	out, err := exec.Command("nix-store", "--store", root, "--add", f).Output()
+	if err != nil {
+		t.Fatal(cmdError("nix-store --add", err))
+	}
+	kept := strings.TrimSpace(string(out))
+	gone := "/nix/store/" + fLibName
+	invalid, err := NixMaterializer{To: root}.protectedInvalid([]string{kept, gone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !invalid[fLibName] || invalid[filepath.Base(kept)] || len(invalid) != 1 {
+		t.Fatalf("invalid = %v, want only %s", invalid, fLibName)
+	}
 }
 
 func TestValidityErrorsCarryNixOutput(t *testing.T) {

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"k3snix/internal/closure"
@@ -123,6 +125,52 @@ func (m NixMaterializer) storeDir() string {
 		return "/nix/store"
 	}
 	return m.StoreDir
+}
+
+// protectedInvalid registers paths as temporary roots with the store and
+// then returns the basenames of those Nix does not count as valid. Realising
+// a path makes Nix add a temporary root for it before checking it, and a
+// collection already running keeps such a root for the rest of its run, so
+// a path valid here stays valid, and one the collection deleted first is
+// reported invalid and fetched again (#81). Realising fails as a whole when
+// a path is gone: those are dropped and the rest realised again. Once a
+// realise succeeds, every path it named was valid after its root was added,
+// so only the dropped ones are invalid.
+func (m NixMaterializer) protectedInvalid(paths []string) (map[string]bool, error) {
+	invalid := map[string]bool{}
+	todo := paths
+	for len(todo) > 0 {
+		err := m.realise(todo)
+		if err == nil {
+			break
+		}
+		gone, ierr := m.invalid(todo)
+		if ierr != nil {
+			return nil, ierr
+		}
+		if len(gone) == 0 {
+			return nil, err
+		}
+		maps.Copy(invalid, gone)
+		todo = slices.DeleteFunc(slices.Clone(todo), func(p string) bool { return gone[filepath.Base(p)] })
+	}
+	return invalid, nil
+}
+
+// realise runs nix-store --realise on paths, never substituting: a path
+// that is gone is fetched by the agent, peer first, not from a cache.
+func (m NixMaterializer) realise(paths []string) error {
+	args := []string{"--option", "substitute", "false", "--realise"}
+	if m.To != "" {
+		args = append([]string{"--store", m.To}, args...)
+	}
+	for _, p := range paths {
+		args = append(args, filepath.Join(m.storeDir(), filepath.Base(p)))
+	}
+	if _, err := exec.Command("nix-store", args...).Output(); err != nil {
+		return cmdError("nix-store --realise", err)
+	}
+	return nil
 }
 
 // invalid returns the basenames of paths that Nix does not count as valid
