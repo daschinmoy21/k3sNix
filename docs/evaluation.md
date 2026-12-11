@@ -87,15 +87,47 @@ because extender scores are capped at 10 and rescaled.
 - Layer score: `S_layer = (bytes of the pod image's layers present on the node
   / total image bytes) × 100`
 - Final score: `S = ω · S_layer + S_k8s`
-- Dynamic weight: `ω = ω1 = 2` when node load is low and balanced, else
-  `ω = ω2 = 0.5`, with the paper's thresholds `h_size = 10`, `h_CPU = 0.6`,
-  `h_STD = 0.16`
+- Dynamic weight, per node: `ω = ω1 = 2` when the node holds more than
+  `h_size` of the image (`D > h_size`), its requested CPU share is below
+  `h_CPU`, and its CPU and memory shares are balanced
+  (`|cpu − mem| / 2 < h_STD`). Otherwise `ω = ω2 = 0.5`. The paper's
+  thresholds are `h_size = 10`, `h_CPU = 0.6` and `h_STD = 0.16`.
 - Layer metadata polled from the registry's `/v2/_catalog` every 10 s, as in
   the paper
 
+`.#lrscheduler` is the upstream kube-scheduler 1.36.4 with the plugin added.
+It runs with `config.yaml`, which adds the plugin at weight 2 to the default
+plugins (the paper's `S_k8s`, `ImageLocality` included). It reads the
+registry address from `LRSCHEDULER_REGISTRY`, as host:port. Given `--config`,
+kube-scheduler ignores `--kubeconfig`, so it runs as a pod, like
+`deploy/31-scheduler.yaml`, or the config names a kubeconfig. The plugin returns
+`ω · S_layer / 2`, because a score may be at most 100, so that weight ×
+score is `ω · S_layer`.
+
 Deviations from the paper are recorded next to the code: K3s instead of
 Kubernetes 1.23, containerd as well as Docker, and any detail the paper leaves
-open.
+open. The main ones:
+
+- A node's layers come from the images the kubelet reports in the node's
+  status, not from each node's Docker API on port 2375. The kubelet reports
+  at most 50 images per node, and it lists the runtime's images only every
+  30 s before writing a changed list into the node status (within 10 s). So
+  a just-pulled image counts up to about 40 s late: in a pod burst, pods
+  scored in that window see no layers on the node that pulled first, and
+  spread as with the default scheduler.
+- `h_size` is read as 10 MB. The paper gives no unit.
+- Layer sizes are the compressed sizes in the registry's manifests.
+- `S_CPU` and `S_STD` use what the node's pods request, without the pod
+  being scheduled.
+
+Consequence for the pinned workloads: `D` counts compressed bytes, and the
+churn images are about 8 MB of zero-filled payload, which compresses to about
+10 KB. So no node ever holds more than `h_size` of a churn image, and every
+churn pod gets `ω2 = 0.5`: the layer score adds at most 50 to `S_k8s`.
+share-a and share-b (about 13 and 18 MB compressed) reach `ω1` only on a node
+that already holds most of their layers. This follows the paper's rule, and
+the report states it. An incompressible churn payload would change it for
+every arm (#58, #64).
 
 ## Workloads and images
 

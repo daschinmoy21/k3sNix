@@ -104,6 +104,27 @@
         };
       };
 
+      # The LRScheduler baseline (#56): upstream kube-scheduler with its Score
+      # plugin, a separate Go module so the main one has no Kubernetes
+      # dependencies. The build runs its unit tests.
+      lrscheduler = pkgs.buildGoModule {
+        pname = "lrscheduler";
+        version = "0.1.0";
+        src = ./baselines/lrscheduler;
+        vendorHash = "sha256-EFBeS4uS2/bhwK1Lo+4UzNIyvsb+AHW2NMPp6vpJBa4=";
+        env.CGO_ENABLED = "0";
+        # "." too, so the check phase runs the plugin's tests.
+        subPackages = [
+          "."
+          "cmd/lrscheduler"
+        ];
+        ldflags = [
+          "-s"
+          "-w"
+        ];
+        postInstall = "install -Dm644 config.yaml $out/share/lrscheduler/config.yaml";
+      };
+
       closures = pkgs.callPackage ./nix/closures.nix {
         nixpkgsRev = nixpkgs.rev or "";
       };
@@ -160,6 +181,7 @@
           imageNix
           closures
           comparison
+          lrscheduler
           ;
         closures-bench = closuresBench;
         closures-bench-large = closuresBenchLarge;
@@ -269,6 +291,7 @@
       checks.${system} = {
         inherit goTests;
         k3snix = k3snix;
+        inherit lrscheduler;
         closures = closures;
         comparison = comparison;
         nodeVariants = import ./nix/node-variants.nix {

@@ -129,7 +129,7 @@ optional comparison run; see [evaluation.md](./evaluation.md). Build items:
       paths with no image copy
 - [x] Pod writes never mutate `/nix/store`, and removing a pod never deletes
       paths another pod requires
-- [ ] LRScheduler reimplemented as a Score plugin in `baselines/lrscheduler/`
+- [x] LRScheduler reimplemented as a Score plugin in `baselines/lrscheduler/`
 
 The workload template is `deploy/examples/hello-hoststore.yaml`. The init
 container posts `{"root", "pod_uid"}` to the node agent's `/v1/fetch`; after
