@@ -3,8 +3,8 @@
 Place K3s pods using Nix store-path inventory on each node, and serve missing
 paths from a K3s-managed in-cluster binary cache.
 
-This is the implementation repo. The design, evaluation protocol, and results
-live in the BTech report.
+This is the implementation repo. The specification is
+[docs/spec.md](docs/spec.md); the report and results live in the BTech report.
 
 ## Status
 
