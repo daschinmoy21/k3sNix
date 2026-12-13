@@ -69,8 +69,8 @@ Out of scope:
 ### 4.1 Catalog and manifests
 
 A manifest lists, for every path of the closure: `path`, `narSize`, `narHash`
-and `references`, plus the closure's `root`. Manifests come from
-`nix path-info --json` on the pinned flake. A pod names its software with the
+and `references`, plus the closure's `root`. `nix/closures.nix` builds the
+manifests from `exportReferencesGraph` on the pinned flake. A pod names its software with the
 `k3snix.io/root` annotation. The extender resolves it through the catalog.
 
 ### 4.2 Agent
@@ -100,9 +100,12 @@ score = round(10 × (1 − missing ÷ max(closure, scale)) × load)
   scale.
 - `load` is `-loaded-factor` (0.25) when the node's CPU use is at least
   `-high-cpu` (0.6), or when the spread of CPU use across the candidates is at
-  least `-high-spread` (0.16, at most 0.5). Otherwise it is 1. This mirrors
-  LRScheduler's dynamic weight, so the arms are compared on placement rules,
-  not load-aware against load-blind.
+  least `-high-spread` (0.16, at most 0.5). Otherwise it is 1. This is
+  modelled on LRScheduler's dynamic weight, so the arms are compared on
+  placement rules, not load-aware against load-blind. It is not the same rule:
+  `-high-spread` is the spread of CPU use across the candidate nodes, while
+  LRScheduler's h_STD is one node's CPU/memory imbalance, `|cpu − mem| / 2`
+  (Eq. 11). Only CPU use is scored.
 - If an agent times out, errors or sends an unusable reply, its node scores as
   cold. If the extender itself fails, default scheduling decides.
 - The scale and factors are starting points, tuned from the §6 runs and then
@@ -120,8 +123,8 @@ as images built from those same closures, in two granularities:
 |---|---|---|---|---|
 | B0 | `vanilla`, coarse | default kube-scheduler (includes `ImageLocality`) | single-layer OCI images from the in-cluster registry | containerd, docker |
 | B1 | `vanilla`, fine | default kube-scheduler | layered OCI images | containerd, docker |
-| B2 | `lrscheduler` | LRScheduler, reimplemented as a Score plugin (`baselines/lrscheduler/`) | layered OCI images | containerd, docker |
-| B3 | `lrscheduler-p2p` | LRScheduler | layered OCI images, layers shared between nodes through K3s's embedded registry mirror | containerd |
+| B2 | `lrscheduler` | LRScheduler, reimplemented as a Score plugin (`baselines/lrscheduler/`) | OCI images, coarse and fine | containerd, docker |
+| B3 | `lrscheduler-p2p` (planned, #88) | LRScheduler | OCI images, coarse and fine, layers shared between nodes through K3s's embedded registry mirror | containerd |
 | B4 | `default-hoststore` | default kube-scheduler | host store, peers then origin | containerd, docker |
 | B5 | `k3snix` | k3snix extender | host store, peers then origin | containerd, docker |
 | B5s | `k3snix-snapshotter` (optional) | k3snix extender | nix-snapshotter rootfs from store paths | containerd |
@@ -142,6 +145,10 @@ Rules:
   scheduler shows nothing new.
 - **Granularity is reported.** B2 and B3 also run at both granularities, and
   every B2 or B3 row names which.
+- **B3 is planned.** It is not yet a node arm, and the embedded registry
+  mirror is not set up (#88). Until it lands, the harness must not assume
+  it. If it misses the measured runs, the report lists B3 as not run and
+  says why.
 - **Runtimes are not mixed.** Arms are compared on the same runtime only. B3
   and B5s have no docker row.
 - **B5s decision rule.** If B5 matches B5s within run-to-run dispersion on
