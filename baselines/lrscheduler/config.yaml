@@ -1,0 +1,14 @@
+# The lrscheduler profile: the default plugins, whose weighted scores sum to
+# S_k8s, plus LRScheduler at weight 2 (W1), so that weight × score is
+# ω·S_layer (plugin.go). Pods opt in with schedulerName: lrscheduler.
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+leaderElection:
+  leaderElect: false
+profiles:
+  - schedulerName: lrscheduler
+    plugins:
+      score:
+        enabled:
+          - name: LRScheduler
+            weight: 2
