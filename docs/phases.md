@@ -4,7 +4,7 @@ The project runs in two phases: Phase 1 is the data plane, and Phase 2 is
 everything else (scheduling, delta fetch, runtime and benchmark), the deck's
 former Phases 2 and 3 merged. Boxes keep the deck's numbering. This document
 lists the build items per phase, the exit criteria, and how the phases map to
-the execution phases in spec.md. Phase 1 has its own detailed plan in
+the execution phases in [spec.md](./spec.md#8-execution-phases). Phase 1 has its own detailed plan in
 [phase1.md](./phase1.md).
 
 ## Phase 0 prerequisite — feasibility gate
@@ -154,8 +154,8 @@ VM test `nix build .#tests.agent-nix` checks this on a real Nix store.
 
 Box 6, benchmark. Build items:
 
-- [ ] Harness with adapters for B0 through B4, and B5 once the extender lands;
-      one command per backend
+- [ ] Harness with adapters for B0 through B5 (arms in
+      [evaluation.md](./evaluation.md#arms)); one command per backend
 - [ ] Store procedures as scripts, not prose: cold node, warm node, skew
       constructed from a real v1 deploy, and per-run store snapshots published
 - [ ] Metrics per spec.md section 6.5: origin and peer bytes, local hits,

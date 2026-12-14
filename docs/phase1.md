@@ -260,8 +260,8 @@ flowchart TB
 
 ## References
 
-- Evaluation protocol, baselines, metrics, and correctness gates: `spec.md`
-  sections 5 through 7 in the BTech report repository
+- Evaluation protocol, baselines, metrics, and correctness gates:
+  [spec.md](./spec.md) sections 5 through 7
 - Reference implementation for slices 1 through 3: the Phase 0/2/3 cut in the
   report repository (parse, inventory, and NAR serving), rewritten fresh here
 - Deck: architecture slide, Phase 1 boxes 1 and 2

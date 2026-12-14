@@ -47,13 +47,22 @@ install guide is empty) and works with containerd only.
 
 ## Arms
 
-| Arm | Scheduler | Delivery | Runtimes |
-|---|---|---|---|
-| `vanilla` | default kube-scheduler (includes ImageLocality) | OCI images | containerd, docker |
-| `lrscheduler` | LRScheduler, reimplemented | OCI images | containerd, docker |
-| `default-hoststore` | default kube-scheduler | host store | containerd, docker |
-| `k3snix` | k3snix extender | host store | containerd, docker |
-| `k3snix-snapshotter` | k3snix extender | nix-snapshotter | containerd |
+| B | Arm | Scheduler | Delivery | Runtimes |
+|---|---|---|---|---|
+| B0 | `vanilla` (coarse images) | default kube-scheduler (includes ImageLocality) | single-layer OCI images | containerd, docker |
+| B1 | `vanilla` (fine images) | default kube-scheduler | layered OCI images | containerd, docker |
+| B2 | `lrscheduler` | LRScheduler, reimplemented | layered OCI images | containerd, docker |
+| B3 | `lrscheduler-p2p` (planned, #88) | LRScheduler, reimplemented | layered OCI images, layers shared between nodes (K3s embedded registry mirror) | containerd |
+| B4 | `default-hoststore` | default kube-scheduler | host store | containerd, docker |
+| B5 | `k3snix` | k3snix extender | host store | containerd, docker |
+| B5s | `k3snix-snapshotter` | k3snix extender | nix-snapshotter | containerd |
+
+The B numbers are the baselines of [spec.md](./spec.md#5-baselines). B0 and
+B1 are one arm, `vanilla`, run at the two image granularities. The harness
+names a run by arm and granularity, and the report names it by B number. B3
+needs a peer layer cache for OCI. K3s ships one, the embedded registry mirror
+(Spegel). It works through containerd only, so B3 has no docker run. B3 is
+not built yet: it is not a node arm, and the mirror is not set up (#88).
 
 `default-hoststore` separates the two effects: `k3snix` against it is the gain
 from placement, and it against `vanilla` is the gain from delivery. Without it
@@ -265,7 +274,4 @@ speedup figure.
 
 ## Open questions
 
-- How these arms map to baselines B0 to B5 in spec.md (report repository).
-  `lrscheduler` is presumably B2's layer scorer and `vanilla` B0; the harness
-  items in phases.md use the B numbers until reconciled.
 - netcup node count: one VPS cannot host a three-node cluster by itself.
