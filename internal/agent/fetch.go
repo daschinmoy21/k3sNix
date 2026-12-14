@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -47,8 +48,9 @@ type FetchReq struct {
 // FetchedPath reports how one closure path reached the store.
 type FetchedPath struct {
 	Path      string `json:"path"`
-	Source    string `json:"source"` // "peer <url>" or "origin"
-	Bytes     int64  `json:"bytes"`  // NAR bytes this request downloaded
+	Source    string `json:"source"`     // "peer <url>" or "origin"
+	Bytes     int64  `json:"bytes"`      // NAR bytes this request downloaded
+	WireBytes int64  `json:"wire_bytes"` // bytes on the wire: Bytes, or fewer if compressed
 	Coalesced bool   `json:"coalesced,omitempty"`
 }
 
@@ -56,17 +58,20 @@ type FetchedPath struct {
 // answer at the start; FetchedBytes is what was downloaded, so the two
 // agree unless another request fetched a path concurrently.
 type FetchResp struct {
-	Closure        string        `json:"closure"`
-	Label          string        `json:"label,omitempty"`
-	TotalPaths     int           `json:"total_paths"`
-	LocalHits      int           `json:"local_hits"`
-	PredictedBytes uint64        `json:"predicted_bytes"`
-	FetchedBytes   int64         `json:"fetched_bytes"`
-	PeerBytes      int64         `json:"peer_bytes"`
-	OriginBytes    int64         `json:"origin_bytes"`
-	DurationMS     float64       `json:"duration_ms"`
-	Fetched        []FetchedPath `json:"fetched"`
-	GCRoot         string        `json:"gc_root,omitempty"`
+	Closure        string `json:"closure"`
+	Label          string `json:"label,omitempty"`
+	TotalPaths     int    `json:"total_paths"`
+	LocalHits      int    `json:"local_hits"`
+	PredictedBytes uint64 `json:"predicted_bytes"`
+	FetchedBytes   int64  `json:"fetched_bytes"`
+	PeerBytes      int64  `json:"peer_bytes"`
+	OriginBytes    int64  `json:"origin_bytes"`
+	// The same, as the compressed bytes actually transferred.
+	PeerWireBytes   int64         `json:"peer_wire_bytes"`
+	OriginWireBytes int64         `json:"origin_wire_bytes"`
+	DurationMS      float64       `json:"duration_ms"`
+	Fetched         []FetchedPath `json:"fetched"`
+	GCRoot          string        `json:"gc_root,omitempty"`
 }
 
 // Materializer makes a verified NAR visible as a store path.
@@ -98,6 +103,7 @@ type fetchState struct {
 	fetchJoined      int64
 	fetchPeerReqs    int64
 	fetchPeerBytes   int64
+	fetchPeerWire    int64
 	fetchPredicted   int64
 	fetchFetched     int64
 	fetchVerifyFails int64
@@ -251,8 +257,10 @@ func (s *Server) Fetch(ctx context.Context, c closure.Closure) (FetchResp, error
 				resp.FetchedBytes += fp.Bytes
 				if fp.Source == "origin" {
 					resp.OriginBytes += fp.Bytes
+					resp.OriginWireBytes += fp.WireBytes
 				} else {
 					resp.PeerBytes += fp.Bytes
+					resp.PeerWireBytes += fp.WireBytes
 				}
 			}()
 		}
@@ -353,7 +361,7 @@ func (s *Server) fetchCoalesced(ctx context.Context, p closure.Path, byPath map[
 
 	// The leader's fetch must not die with its own request while others
 	// wait on it.
-	source, n, err := s.fetchPath(context.WithoutCancel(ctx), p, byPath, peers)
+	source, n, wire, err := s.fetchPath(context.WithoutCancel(ctx), p, byPath, peers)
 	c.source, c.err = source, err
 	s.mu.Lock()
 	delete(s.fetches, p.Path)
@@ -363,7 +371,7 @@ func (s *Server) fetchCoalesced(ctx context.Context, p closure.Path, byPath map[
 	}
 	s.mu.Unlock()
 	close(c.done)
-	return FetchedPath{Path: p.Path, Source: source, Bytes: n}, err
+	return FetchedPath{Path: p.Path, Source: source, Bytes: n, WireBytes: wire}, err
 }
 
 // validHaves moves paths the store listing shows but Nix does not count as
@@ -418,16 +426,17 @@ func (s *Server) present(p closure.Path) bool {
 // fetchPath tries every peer in order and then the origin. A source that
 // lacks the path, fails, or serves bytes that do not match the catalog is
 // skipped.
-func (s *Server) fetchPath(ctx context.Context, p closure.Path, byPath map[string]closure.Path, peers []string) (string, int64, error) {
+func (s *Server) fetchPath(ctx context.Context, p closure.Path, byPath map[string]closure.Path, peers []string) (string, int64, int64, error) {
 	var errs []string
 	for _, peer := range peers {
-		n, reqs, err := s.fetchFrom(ctx, peer, p, byPath)
+		n, wire, reqs, err := s.fetchFrom(ctx, peer, p, byPath)
 		if err == nil {
 			s.mu.Lock()
 			s.fetchPeerReqs += reqs
 			s.fetchPeerBytes += n
+			s.fetchPeerWire += wire
 			s.mu.Unlock()
-			return "peer " + peer, n, nil
+			return "peer " + peer, n, wire, nil
 		}
 		if !errors.Is(err, errNotServed) {
 			errs = append(errs, fmt.Sprintf("peer %s: %v", peer, err))
@@ -435,85 +444,147 @@ func (s *Server) fetchPath(ctx context.Context, p closure.Path, byPath map[strin
 	}
 	if s.Origin == "" {
 		errs = append(errs, "no origin configured")
-		return "", 0, fmt.Errorf("no source served the path: %s", strings.Join(errs, "; "))
+		return "", 0, 0, fmt.Errorf("no source served the path: %s", strings.Join(errs, "; "))
 	}
-	n, reqs, err := s.fetchFrom(ctx, s.Origin, p, byPath)
+	n, wire, reqs, err := s.fetchFrom(ctx, s.Origin, p, byPath)
 	if err != nil {
 		errs = append(errs, fmt.Sprintf("origin: %v", err))
-		return "", 0, fmt.Errorf("no source served the path: %s", strings.Join(errs, "; "))
+		return "", 0, 0, fmt.Errorf("no source served the path: %s", strings.Join(errs, "; "))
 	}
 	// The narinfo bytes are small and not part of the NAR count; the
 	// origin counters keep the NAR bytes so they compare with narSize.
-	s.countOrigin(reqs, n)
-	return "origin", n, nil
+	s.countOrigin(reqs, n, wire)
+	return "origin", n, wire, nil
 }
 
 var errNotServed = errors.New("not served")
 
 // fetchFrom downloads p's narinfo and NAR from base, verifies the NAR
-// against the catalog, and materializes it. It returns the NAR bytes and
-// the number of requests made.
-func (s *Server) fetchFrom(ctx context.Context, base string, p closure.Path, byPath map[string]closure.Path) (int64, int64, error) {
+// against the catalog, and materializes it. It returns the NAR bytes, the
+// bytes on the wire (fewer when the NAR came compressed) and the number of
+// requests made.
+func (s *Server) fetchFrom(ctx context.Context, base string, p closure.Path, byPath map[string]closure.Path) (int64, int64, int64, error) {
 	base = strings.TrimRight(base, "/")
 	hash := filepath.Base(p.Path)[:32]
 	nctx, cancel := context.WithTimeout(ctx, fetchNarinfoTimeout)
 	defer cancel()
 	info, err := getSmall(nctx, base+"/"+hash+".narinfo")
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	fields := parseNarinfoFields(info)
 	// Peers may keep their store elsewhere (the k3d agents use
 	// /data/store), so only the store path's name has to match.
 	if filepath.Base(fields["StorePath"]) != filepath.Base(p.Path) {
-		return 0, 1, fmt.Errorf("narinfo is for %q", fields["StorePath"])
+		return 0, 0, 1, fmt.Errorf("narinfo is for %q", fields["StorePath"])
 	}
-	if c := fields["Compression"]; c != "" && c != "none" {
-		return 0, 1, fmt.Errorf("narinfo compression %q is not supported", c)
+	compression := fields["Compression"]
+	if !knownCompression(compression) {
+		return 0, 0, 1, fmt.Errorf("narinfo compression %q is not supported", compression)
 	}
 	url := fields["URL"]
 	if url == "" || strings.Contains(url, "://") || strings.HasPrefix(url, "/") {
-		return 0, 1, fmt.Errorf("narinfo URL %q is not a relative path", url)
+		return 0, 0, 1, fmt.Errorf("narinfo URL %q is not a relative path", url)
 	}
 
-	f, err := s.downloadNAR(ctx, base+"/"+url, p)
+	f, wire, err := s.downloadNAR(ctx, base+"/"+url, p, compression)
 	if err != nil {
-		return 0, 2, err
+		return 0, 0, 2, err
 	}
 	defer func() {
 		f.Close()
 		os.Remove(f.Name())
 	}()
 	if err := s.Materializer.Materialize(p, f, byPath); err != nil {
-		return 0, 2, fmt.Errorf("materialize: %w", err)
+		return 0, 0, 2, fmt.Errorf("materialize: %w", err)
 	}
-	return int64(p.NarSize), 2, nil
+	return int64(p.NarSize), wire, 2, nil
 }
 
-// downloadNAR streams url into a temp file and checks its size and SHA-256
-// against the catalog entry. The file is removed unless it verifies.
-func (s *Server) downloadNAR(ctx context.Context, url string, p closure.Path) (*os.File, error) {
+// knownCompression reports whether narReader can decode a narinfo
+// Compression value.
+func knownCompression(c string) bool { return c == "" || c == "none" || c == "gzip" }
+
+// narReader returns the NAR stream inside body, compressed as narinfo's
+// Compression says.
+func narReader(body io.Reader, compression string) (io.Reader, error) {
+	switch compression {
+	case "", "none":
+		return body, nil
+	case "gzip":
+		return gzip.NewReader(body)
+	}
+	return nil, fmt.Errorf("narinfo compression %q is not supported", compression)
+}
+
+// countingReader counts the bytes read through it and keeps the first
+// read error other than EOF.
+type countingReader struct {
+	r   io.Reader
+	n   int64
+	err error
+}
+
+func (c *countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += int64(n)
+	if err != nil && err != io.EOF && c.err == nil {
+		c.err = err
+	}
+	return n, err
+}
+
+// readNAR decompresses body as compression says into w and checks the NAR
+// against want (nix base32 SHA-256) and size; source names where those came
+// from in the error. It returns the bytes read off the wire. bad means the
+// bytes arrived but are not that NAR: undecodable, or the wrong size or
+// hash. A network error is not bad: the source may be fine.
+func readNAR(body io.Reader, compression string, w io.Writer, size int64, want, source string) (int64, bool, error) {
+	wire := &countingReader{r: body}
+	z, err := narReader(wire, compression)
+	if err != nil {
+		return wire.n, wire.err == nil, fmt.Errorf("NAR: %w", err)
+	}
+	nar := &countingReader{r: z}
+	h := sha256.New()
+	// One byte past size so an oversized body, or a decompression bomb,
+	// fails without reading on.
+	n, err := io.Copy(io.MultiWriter(w, h), io.LimitReader(nar, size+1))
+	if err != nil {
+		return wire.n, nar.err != nil && wire.err == nil, fmt.Errorf("NAR: %w", err)
+	}
+	if got := nixbase32.EncodeToString(h.Sum(nil)); n != size || got != want {
+		return wire.n, true, fmt.Errorf("NAR is sha256:%s (%d bytes), %s says sha256:%s (%d bytes)", got, n, source, want, size)
+	}
+	return wire.n, false, nil
+}
+
+// downloadNAR streams url into a temp file, decompressing it as compression
+// says, and checks the NAR's size and SHA-256 against the catalog entry. The
+// file is removed unless it verifies. It also returns the bytes read off the
+// wire.
+func (s *Server) downloadNAR(ctx context.Context, url string, p closure.Path, compression string) (*os.File, int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, fetchNARTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, originMaxBody))
-		return nil, fmt.Errorf("NAR: unexpected status %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("NAR: unexpected status %d", resp.StatusCode)
 	}
 	if err := os.MkdirAll(os.TempDir(), 0o700); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	f, err := os.CreateTemp("", "k3snix-fetch-")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	ok := false
 	defer func() {
@@ -522,25 +593,20 @@ func (s *Server) downloadNAR(ctx context.Context, url string, p closure.Path) (*
 			os.Remove(f.Name())
 		}
 	}()
-	h := sha256.New()
-	size := int64(p.NarSize)
-	// One byte past narSize so an oversized body fails.
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, size+1))
+	wire, bad, err := readNAR(resp.Body, compression, f, int64(p.NarSize), p.NarHashNix32(), "catalog")
 	if err != nil {
-		return nil, err
-	}
-	got, want := nixbase32.EncodeToString(h.Sum(nil)), p.NarHashNix32()
-	if n != size || got != want {
-		s.mu.Lock()
-		s.fetchVerifyFails++
-		s.mu.Unlock()
-		return nil, fmt.Errorf("NAR is sha256:%s (%d bytes), catalog says sha256:%s (%d bytes)", got, n, want, size)
+		if bad {
+			s.mu.Lock()
+			s.fetchVerifyFails++
+			s.mu.Unlock()
+		}
+		return nil, 0, err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	ok = true
-	return f, nil
+	return f, wire, nil
 }
 
 // getSmall GETs a small document. A 404 is errNotServed.
@@ -624,6 +690,7 @@ func (s *Server) writeFetchMetrics(w io.Writer) {
 	fmt.Fprintf(w, "k3snix_fetch_coalesced %d\n", f.fetchJoined)
 	fmt.Fprintf(w, "k3snix_fetch_peer_requests %d\n", f.fetchPeerReqs)
 	fmt.Fprintf(w, "k3snix_fetch_peer_bytes %d\n", f.fetchPeerBytes)
+	fmt.Fprintf(w, "k3snix_fetch_peer_wire_bytes %d\n", f.fetchPeerWire)
 	fmt.Fprintf(w, "k3snix_fetch_predicted_bytes %d\n", f.fetchPredicted)
 	fmt.Fprintf(w, "k3snix_fetch_fetched_bytes %d\n", f.fetchFetched)
 	fmt.Fprintf(w, "k3snix_fetch_verify_failures %d\n", f.fetchVerifyFails)
