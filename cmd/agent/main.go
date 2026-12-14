@@ -35,6 +35,7 @@ func main() {
 		maxReqBody = flag.Int64("max-request-bytes", 16<<20, "cap on a /v1/missing_bytes request body")
 		originNAR  = flag.Int64("origin-max-nar-bytes", 1<<30, "cap on the NAR a /v1/origin_probe may download")
 		catOnly    = flag.Bool("catalog-only", false, "serve narinfo and NARs only for store paths in the catalog")
+		compress   = flag.String("nar-compression", "none", "codec NARs are served with: none or gzip")
 		signKey    = flag.String("sign-key-file", "", "nix secret key file used to sign narinfo (nix key generate-secret)")
 		material   = flag.String("materialize", "", "enable /v1/fetch: \"dir\" unpacks NARs into -store, \"nix\" imports them with nix copy")
 		peers      = flag.String("peers", "", "comma-separated peer cache URLs /v1/fetch tries before the origin")
@@ -66,6 +67,10 @@ func main() {
 		log.Fatal("-catalog-only requires -catalog")
 	}
 	s.CatalogOnly = *catOnly
+	if *compress != "none" && *compress != "gzip" {
+		log.Fatalf("-nar-compression %q: want none or gzip", *compress)
+	}
+	s.Compression = *compress
 	if *signKey != "" {
 		key, err := agent.LoadSigningKey(*signKey)
 		if err != nil {

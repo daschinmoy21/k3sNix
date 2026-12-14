@@ -302,18 +302,19 @@ func TestOriginNARProbe(t *testing.T) {
 }
 
 func TestOriginNARProbeRejectsBadNAR(t *testing.T) {
-	const narinfo = "StorePath: /nix/store/" + catName + "\nURL: nar/" + catHash + ".nar\nCompression: none\n" +
+	const narinfo = "StorePath: /nix/store/" + catName + "\nURL: nar/" + catHash + ".nar\nCompression: %s\n" +
 		"NarHash: sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73\nNarSize: 5\n" // sha256 of ""
 	for _, tc := range []struct {
-		name, nar string
+		name, nar, compression string
 	}{
-		{"wrong bytes", "hello"},
-		{"too long", "hello world"},
-		{"too short", "hi"},
+		{"wrong bytes", "hello", "none"},
+		{"too long", "hello world", "none"},
+		{"too short", "hi", "none"},
+		{"not gzip", "hello", "gzip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("/"+catHash+".narinfo", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, narinfo) })
+			mux.HandleFunc("/"+catHash+".narinfo", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, narinfo, tc.compression) })
 			mux.HandleFunc("/nar/"+catHash+".nar", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, tc.nar) })
 			upstream := httptest.NewServer(mux)
 			defer upstream.Close()

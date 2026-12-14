@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -62,6 +63,12 @@ type Server struct {
 	// a path that is already being dumped waits on that dump and does not
 	// take a slot. Zero means defaultMaxConcurrentDumps.
 	MaxConcurrentDumps int
+
+	// Compression is the codec NARs are served with: "none" (or empty) or
+	// "gzip", the codec of the registry's OCI layers. Narinfo then names the
+	// compressed file and its FileHash and FileSize; NarHash and NarSize
+	// stay those of the NAR.
+	Compression string
 
 	// DumpWaitTimeout bounds how long a request waits for a free dump slot.
 	// A request that times out, and any request waiting on the same path,
@@ -142,19 +149,24 @@ type Server struct {
 	dumpSemOnce          sync.Once
 	dumpSem              chan struct{} // one token per running dump
 	narServed            int64
-	bytesServed          int64
+	bytesServed          int64 // NAR bytes of the NARs served in full
+	wireBytesServed      int64 // bytes written for NARs, compressed or not
 	narHashMismatches    int64
 	originRequests       int64
 	originBytes          int64
+	originWireBytes      int64
 	originVerifyFailures int64
 }
 
 // dumpResult is a finished NAR dump kept on disk so waiters can copy the
 // same bytes that the narinfo hash describes.
 type dumpResult struct {
-	file string
+	file string // the file served: the NAR, or the NAR compressed
 	size int64
 	hash string // nix base32 of the SHA-256 over the NAR bytes
+
+	fileSize int64  // size of file
+	fileHash string // nix base32 of the SHA-256 over file
 }
 
 type dumpCall struct {
@@ -246,17 +258,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	narServed, bytesServed := s.narServed, s.bytesServed
-	originRequests, originBytes := s.originRequests, s.originBytes
+	narServed, bytesServed, wireBytes := s.narServed, s.bytesServed, s.wireBytesServed
+	originRequests, originBytes, originWire := s.originRequests, s.originBytes, s.originWireBytes
 	mismatches, verifyFailures := s.narHashMismatches, s.originVerifyFailures
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	fmt.Fprintf(w, "k3snix_nar_served %d\n", narServed)
 	fmt.Fprintf(w, "k3snix_nar_bytes_served %d\n", bytesServed)
+	fmt.Fprintf(w, "k3snix_nar_wire_bytes_served %d\n", wireBytes)
 	fmt.Fprintf(w, "k3snix_nar_hash_mismatches %d\n", mismatches)
 	fmt.Fprintf(w, "k3snix_store_paths %d\n", s.Store.Count())
 	fmt.Fprintf(w, "k3snix_origin_requests %d\n", originRequests)
 	fmt.Fprintf(w, "k3snix_origin_bytes %d\n", originBytes)
+	fmt.Fprintf(w, "k3snix_origin_wire_bytes %d\n", originWire)
 	fmt.Fprintf(w, "k3snix_origin_verify_failures %d\n", verifyFailures)
 	s.writeFetchMetrics(w)
 	procstats.Write(w, "k3snix")
@@ -378,8 +392,8 @@ func (s *Server) handleCache(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.serveNarinfo(w, r, hash)
-	case strings.HasPrefix(p, "nar/") && strings.HasSuffix(p, ".nar"):
-		hash := strings.TrimSuffix(strings.TrimPrefix(p, "nar/"), ".nar")
+	case strings.HasPrefix(p, "nar/") && strings.HasSuffix(p, s.narExt()):
+		hash := strings.TrimSuffix(strings.TrimPrefix(p, "nar/"), s.narExt())
 		if !validStoreHash(hash) {
 			http.NotFound(w, r)
 			return
@@ -399,10 +413,25 @@ func validStoreHash(s string) bool {
 	return len(s) == 32 && nixbase32.IsValid(s)
 }
 
+// gzipped reports whether NARs are served gzip-compressed.
+func (s *Server) gzipped() bool { return s.Compression == "gzip" }
+
+// narExt is the extension of the NAR URLs narinfo names.
+func (s *Server) narExt() string {
+	if s.gzipped() {
+		return ".nar.gz"
+	}
+	return ".nar"
+}
+
 // serveNarinfo answers from the catalog when it records the path's narHash
 // and narSize, so a narinfo request never costs a dump; serveNAR then
 // refuses any dump that disagrees with those values. Paths the catalog does
-// not describe are dumped and described by the dump itself.
+// not describe are dumped and described by the dump itself. A compressed
+// file's FileHash and FileSize are only known after a dump, so a catalog
+// answer leaves them out; Nix treats both as optional and checks NarHash
+// after decompressing. Dumping here instead would put the dump and the
+// compression behind the fetcher's short narinfo timeout.
 func (s *Server) serveNarinfo(w http.ResponseWriter, r *http.Request, hash string) {
 	path := s.Store.LookupHash(hash)
 	if path == "" {
@@ -415,6 +444,11 @@ func (s *Server) serveNarinfo(w http.ResponseWriter, r *http.Request, hash strin
 		return
 	}
 	narHash, narSize := meta.NarHashNix32(), int64(meta.NarSize)
+	var fileHash string // empty: FileHash and FileSize unknown, left out
+	var fileSize int64
+	if !s.gzipped() {
+		fileHash, fileSize = narHash, narSize
+	}
 	if narHash == "" || narSize == 0 {
 		res, release, err := s.dumpCoalesced(r.Context(), path)
 		defer release()
@@ -424,15 +458,22 @@ func (s *Server) serveNarinfo(w http.ResponseWriter, r *http.Request, hash strin
 			return
 		}
 		narHash, narSize = res.hash, res.size
+		fileHash, fileSize = res.fileHash, res.fileSize
 	}
 	refs := s.references(path)
 	w.Header().Set("Content-Type", "text/x-nix-narinfo")
 	storePath := filepath.Join(s.nixStoreDir(), filepath.Base(path))
 	fmt.Fprintf(w, "StorePath: %s\n", storePath)
-	fmt.Fprintf(w, "URL: nar/%s.nar\n", hash)
-	fmt.Fprintf(w, "Compression: none\n")
-	fmt.Fprintf(w, "FileHash: sha256:%s\n", narHash)
-	fmt.Fprintf(w, "FileSize: %d\n", narSize)
+	fmt.Fprintf(w, "URL: nar/%s%s\n", hash, s.narExt())
+	compression := "none"
+	if s.gzipped() {
+		compression = "gzip"
+	}
+	fmt.Fprintf(w, "Compression: %s\n", compression)
+	if fileHash != "" {
+		fmt.Fprintf(w, "FileHash: sha256:%s\n", fileHash)
+		fmt.Fprintf(w, "FileSize: %d\n", fileSize)
+	}
 	fmt.Fprintf(w, "NarHash: sha256:%s\n", narHash)
 	fmt.Fprintf(w, "NarSize: %d\n", narSize)
 	fmt.Fprintf(w, "References: %s\n", strings.Join(refs, " "))
@@ -480,12 +521,16 @@ func (s *Server) serveNAR(w http.ResponseWriter, r *http.Request, hash string) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/x-nix-nar")
-	w.Header().Set("Content-Length", strconv.FormatInt(res.size, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(res.fileSize, 10))
 	w.WriteHeader(http.StatusOK)
 	n, _ := io.Copy(w, f)
 	s.mu.Lock()
 	s.narServed++
-	s.bytesServed += n
+	s.wireBytesServed += n
+	if n == res.fileSize {
+		// A compressed prefix has no NAR size, so only whole NARs count.
+		s.bytesServed += res.size
+	}
 	s.mu.Unlock()
 }
 
@@ -550,7 +595,7 @@ func (s *Server) finishDump(path string, c *dumpCall, res dumpResult, err error)
 	if err != nil {
 		delete(s.dumps, path)
 	} else {
-		s.dumpBytes += res.size
+		s.dumpBytes += res.fileSize
 	}
 	s.mu.Unlock()
 	close(c.done)
@@ -644,7 +689,7 @@ func (s *Server) evictLocked(now time.Time) {
 // Callers must hold s.mu.
 func (s *Server) dropLocked(path string, c *dumpCall) {
 	delete(s.dumps, path)
-	s.dumpBytes -= c.res.size
+	s.dumpBytes -= c.res.fileSize
 	if c.res.file != "" {
 		_ = os.Remove(c.res.file)
 	}
@@ -683,8 +728,45 @@ func (s *Server) dumpOnce(path string) (dumpResult, error) {
 	if err != nil {
 		return dumpResult{}, err
 	}
+	res := dumpResult{file: name, size: size, hash: nixbase32.EncodeToString(h.Sum(nil))}
+	res.fileSize, res.fileHash = res.size, res.hash
+	if s.gzipped() {
+		// The NAR file is removed on return; only the compressed one is kept.
+		return gzipDump(tmp, res)
+	}
 	kept = true
-	return dumpResult{file: name, size: size, hash: nixbase32.EncodeToString(h.Sum(nil))}, nil
+	return res, nil
+}
+
+// gzipDump compresses the NAR in nar into a new temp file and returns res
+// describing it. The temp file is removed unless compression succeeds.
+func gzipDump(nar *os.File, res dumpResult) (dumpResult, error) {
+	if _, err := nar.Seek(0, io.SeekStart); err != nil {
+		return dumpResult{}, err
+	}
+	out, err := os.CreateTemp("", "k3snix-nar-gz-")
+	if err != nil {
+		return dumpResult{}, err
+	}
+	h := sha256.New()
+	zw := gzip.NewWriter(io.MultiWriter(out, h))
+	_, err = io.Copy(zw, nar)
+	if cerr := zw.Close(); err == nil {
+		err = cerr
+	}
+	var size int64
+	if err == nil {
+		size, err = out.Seek(0, io.SeekCurrent)
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(out.Name())
+		return dumpResult{}, fmt.Errorf("gzip NAR: %w", err)
+	}
+	res.file, res.fileSize, res.fileHash = out.Name(), size, nixbase32.EncodeToString(h.Sum(nil))
+	return res, nil
 }
 
 // references returns the sorted basenames a store path refers to: from the

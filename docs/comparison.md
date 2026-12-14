@@ -178,8 +178,16 @@ the runtime-sized model and live floor check verify this. Fine share-a reports
 13,975,027 bytes. Runtime image sizes are not transfer sizes.
 
 Raw savings describe content reuse and placement. They are **not network
-savings**: the current agent serves uncompressed NARs, while skopeo pushes
-gzipped layers. The wire table reports this difference honestly. Churn is
+savings**: these runs served uncompressed NARs, while skopeo pushes gzipped
+layers. The wire table reports this difference honestly. The agent and origin
+can now serve gzip NARs, the registry's codec (`-nar-compression=gzip`, #44):
+narinfo then names `nar/<hash>.nar.gz` with the uncompressed `NarHash` and
+`NarSize` that placement and signatures use. For catalog paths it leaves out
+`FileHash` and `FileSize`: they need a dump and a compression, which would
+not fit the fetcher's 5 s narinfo timeout on a big path, and Nix treats them
+as optional. `k3snix_nar_bytes_served`, `k3snix_origin_bytes` and
+`k3snix_fetch_peer_bytes` still count NAR bytes; the `*_wire_bytes` counters
+count what crossed the network. These tables are not yet rerun with gzip. Churn is
 zero-filled and compresses almost away; real coreutils gives the meaningful
 compression comparison. Equal-compressor gzip numbers remain in the model.
 

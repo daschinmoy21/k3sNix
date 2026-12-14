@@ -3,7 +3,6 @@ package agent
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"k3snix/internal/closure"
-	"k3snix/internal/nixbase32"
 )
 
 // originClientTimeout bounds the probe's small GETs (nix-cache-info and
@@ -94,7 +92,7 @@ func (s *Server) probeCacheInfo(w http.ResponseWriter) {
 		http.Error(w, fmt.Sprintf("origin probe: %v", err), http.StatusBadGateway)
 		return
 	}
-	s.countOrigin(1, int64(len(body)))
+	s.countOrigin(1, int64(len(body)), int64(len(body)))
 	w.Header().Set("Content-Type", ctype)
 	w.WriteHeader(http.StatusOK)
 	w.Write(body)
@@ -109,8 +107,9 @@ func (s *Server) probeNAR(hash string) (OriginNARProbe, error) {
 		return OriginNARProbe{}, err
 	}
 	fields := parseNarinfoFields(info)
-	if c := fields["Compression"]; c != "" && c != "none" {
-		return OriginNARProbe{}, fmt.Errorf("narinfo compression %q is not supported", c)
+	compression := fields["Compression"]
+	if !knownCompression(compression) {
+		return OriginNARProbe{}, fmt.Errorf("narinfo compression %q is not supported", compression)
 	}
 	want := closure.NormalizeSHA256(fields["NarHash"])
 	if want == "" {
@@ -142,23 +141,17 @@ func (s *Server) probeNAR(hash string) (OriginNARProbe, error) {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, originMaxBody))
 		return OriginNARProbe{}, fmt.Errorf("NAR: unexpected status %d", resp.StatusCode)
 	}
-	h := sha256.New()
-	// One byte past NarSize so an oversized body fails instead of hashing
-	// a prefix that happens to match.
-	n, err := io.Copy(h, io.LimitReader(resp.Body, size+1))
+	wire, bad, err := readNAR(resp.Body, compression, io.Discard, size, want, "narinfo")
 	if err != nil {
+		if bad {
+			s.mu.Lock()
+			s.originVerifyFailures++
+			s.mu.Unlock()
+		}
 		return OriginNARProbe{}, err
 	}
-	got := nixbase32.EncodeToString(h.Sum(nil))
-	if n != size || got != want {
-		s.mu.Lock()
-		s.originVerifyFailures++
-		s.mu.Unlock()
-		return OriginNARProbe{}, fmt.Errorf("NAR is sha256:%s (%d bytes), narinfo says sha256:%s (%d bytes)",
-			got, n, want, size)
-	}
-	total := int64(len(info)) + n
-	s.countOrigin(2, total)
+	total := int64(len(info)) + size
+	s.countOrigin(2, total, int64(len(info))+wire)
 	return OriginNARProbe{
 		StorePath: fields["StorePath"],
 		NarHash:   "sha256:" + want,
@@ -194,10 +187,13 @@ func (s *Server) originGetSmall(path string) ([]byte, string, error) {
 	return body, resp.Header.Get("Content-Type"), nil
 }
 
-func (s *Server) countOrigin(requests, n int64) {
+// countOrigin counts origin requests, their NAR bytes, and their bytes on
+// the wire, which are fewer when the origin compresses.
+func (s *Server) countOrigin(requests, n, wire int64) {
 	s.mu.Lock()
 	s.originRequests += requests
 	s.originBytes += n
+	s.originWireBytes += wire
 	s.mu.Unlock()
 }
 
