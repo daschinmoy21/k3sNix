@@ -247,6 +247,31 @@ Per run, per cluster:
 Every result records the cluster, node specs, measured RTT and bandwidth
 between nodes, runtime, arm, image granularity, scenario, and the git commit.
 
+Each run writes one result file in the schema `hack/results.py` documents and
+checks (`k3snix-result/1`). The file holds the run's metadata, including its
+B number, store state, the `tc` limit between nodes (null when unshaped) and
+trace settings (the gap for churn, the replicas for burst; null otherwise),
+one
+record per pod and the cluster metrics; a value the run could not measure is
+null. `hack/results.py DIR` turns a directory of them into two tables, pods
+and cluster metrics, with one row per cluster, runtime, scenario, store
+state, shaping, trace settings, arm and granularity, and each cell the median
+across repetitions with the min to max range. Two files for the same
+repetition of a row are refused, so a redo must replace the run it repeats.
+A pod that never became ready (`ready_s` null, and `node` null if it was
+never scheduled) is counted under Failed pods, and its run is left out of the
+ready-time cells. Time to ready uses nearest-rank percentiles, so with few
+pods p99 is the slowest pod.
+
+The pods come from `hack/trace.py SCENARIO --seed N`. The store state (#60)
+first deploys the scenario's seed label: `churn-v1` for churn, `share-a` for
+sharing, `unrelated-a` for unrelated. The trace then schedules what follows:
+`churn-v2` to `v4`, `share-b`, or `unrelated-b`. So churn runs from the skew
+state, and sharing and unrelated from a warm one; `hack/results.py` refuses
+other pairings. A burst schedules `share-a` replicas at once, from a cold or
+warm store. The seed draws only the gaps between pods, so every arm
+replays the same labels in the same order.
+
 ## Run plan
 
 - `local`: every arm and runtime once, as a correctness pass. For the
