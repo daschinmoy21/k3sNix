@@ -249,28 +249,42 @@ between nodes, runtime, arm, image granularity, scenario, and the git commit.
 
 Each run writes one result file in the schema `hack/results.py` documents and
 checks (`k3snix-result/1`). The file holds the run's metadata, including its
-B number, store state, the `tc` limit between nodes (null when unshaped) and
-trace settings (the gap for churn, the replicas for burst; null otherwise),
-one
-record per pod and the cluster metrics; a value the run could not measure is
-null. `hack/results.py DIR` turns a directory of them into two tables, pods
-and cluster metrics, with one row per cluster, runtime, scenario, store
-state, shaping, trace settings, arm and granularity, and each cell the median
-across repetitions with the min to max range. Two files for the same
-repetition of a row are refused, so a redo must replace the run it repeats.
-A pod that never became ready (`ready_s` null, and `node` null if it was
-never scheduled) is counted under Failed pods, and its run is left out of the
-ready-time cells. Time to ready uses nearest-rank percentiles, so with few
-pods p99 is the slowest pod.
+B number, workload set, store state, the `tc` limit between nodes (null when
+unshaped) and trace settings (the gap for a trace of several pods, the
+replicas for a burst; null otherwise), one record per pod and the cluster
+metrics; a value the run could not measure is null. A pod's `bytes_origin`
+and `bytes_peer` are bytes on the network, gzip layers or NARs as sent, so
+they compare across arms; `nar_bytes_origin` and `nar_bytes_peer` are the
+uncompressed NAR bytes, null for the OCI arms.
 
-The pods come from `hack/trace.py SCENARIO --seed N`. The store state (#60)
-first deploys the scenario's seed label: `churn-v1` for churn, `share-a` for
-sharing, `unrelated-a` for unrelated. The trace then schedules what follows:
-`churn-v2` to `v4`, `share-b`, or `unrelated-b`. So churn runs from the skew
-state, and sharing and unrelated from a warm one; `hack/results.py` refuses
-other pairings. A burst schedules `share-a` replicas at once, from a cold or
-warm store. The seed draws only the gaps between pods, so every arm
-replays the same labels in the same order.
+`hack/results.py DIR` turns a directory of result files into two tables, pods
+and cluster metrics, with one row per cluster, runtime, workload set,
+scenario, store state, shaping, trace settings, arm and granularity, and each
+cell the median across repetitions with the min to max range. A row with
+fewer than the 5 repetitions spec.md asks for shows its runs as "n of 5".
+Two files for the same repetition of a row are refused, so a redo must
+replace the run it repeats. A pod that never became ready (`ready_s` null,
+and `node` null if it was never scheduled) is counted under Failed pods, and
+its run is left out of the ready-time cells. Time to ready uses nearest-rank
+percentiles, so with few pods p99 is the slowest pod.
+
+The pods come from `hack/trace.py SCENARIO --seed N`, by default from the
+bench workloads. The ci fixtures (`--workloads ci`) are for smoke tests only:
+their sharing pair (`hello`, `coreutils`) is in NixOS system closures, so every
+node scores alike, and their churn ladder is zero-filled, the compression best
+case. The store state (#60) first deploys the scenario's seed label on one
+node, and the trace schedules what follows:
+
+| Scenario | Store state | Seed label | Trace |
+|---|---|---|---|
+| churn | skew | `nginx-old` | `nginx-prev` (full rebuild), `nginx-next` (one-package bump) |
+| sharing | sharing | `nginx-next` | `curl-next`, `redis-next` |
+| unrelated | unrelated | `dense-v1` | `nginx-old` |
+| dense | skew | `dense-v1` | `dense-v2`, the incompressible churn control |
+| burst | cold or warm | – (warm: `nginx-next`) | `nginx-next` replicas at once |
+
+The seed draws only the gaps between pods, so every arm replays the same
+labels in the same order.
 
 ## Run plan
 

@@ -198,11 +198,20 @@ Each scenario starts from a scripted store state, never a hand-prepared one:
 - **cold:** no workload paths on any node;
 - **warm:** one node holds the closure;
 - **skew:** built from a real deploy of v1, then v2 is scheduled
-  (version churn);
-- **sharing:** one node holds `share-a`, and `share-b` is scheduled;
+  (version churn; with the bench workloads, `nginx-old`, then `nginx-prev`
+  and `nginx-next`);
+- **sharing:** one node holds a closure that shares libraries with the next
+  one (bench: `nginx-next`, then `curl-next` and `redis-next`; CI fixtures:
+  `share-a`, then `share-b`);
 - **unrelated:** the negative control; no arm should gain;
+- **dense:** the incompressible control, `dense-v1` then `dense-v2` from the
+  skew state;
 - **burst:** N replicas at once, which checks that replicas spread instead of
   heating one node.
+
+`hack/trace.py` holds the exact labels per scenario, and
+[evaluation.md](evaluation.md) lists them. Measured runs use the bench
+workloads; the CI fixtures are for smoke tests only (§6.2).
 
 Node stores, runtime image stores and the registry are reset to the starting
 state before every run. A snapshot of each node's store is published with the
