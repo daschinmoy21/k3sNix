@@ -239,6 +239,20 @@ in
       '';
     };
 
+    # Resets, seeds and snapshots this node's stores between runs (#60).
+    environment.systemPackages = [
+      (import ./store-state.nix {
+        inherit pkgs hostStore;
+        inherit (cfg)
+          arm
+          runtime
+          registry
+          serveRegistry
+          ;
+        k3s = config.services.k3s.package;
+      })
+    ];
+
     # Host-store arms: the agent registers fetched paths through the nix
     # daemon and keeps one root per pod here (-gcroots-dir), so
     # nix-collect-garbage never removes a path a running pod needs.

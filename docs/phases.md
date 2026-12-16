@@ -156,8 +156,9 @@ Box 6, benchmark. Build items:
 
 - [ ] Harness with adapters for B0 through B5 (arms in
       [evaluation.md](./evaluation.md#arms)); one command per backend
-- [ ] Store procedures as scripts, not prose: cold node, warm node, skew
+- [x] Store procedures as scripts, not prose: cold node, warm node, skew
       constructed from a real v1 deploy, and per-run store snapshots published
+      (`k3snix-store-state`, nix/store-state.nix)
 - [ ] Metrics per spec.md section 6.5: origin and peer bytes, local hits,
       predicted versus fetched missing bytes, time-to-ready p50, p95, and p99,
       schedule latency, warm-node CPU, cache-hit ratio, and disk bytes in
