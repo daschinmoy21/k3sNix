@@ -28,6 +28,10 @@ let
     "k3snix"
   ];
   hostStore = lib.elem cfg.arm hostStoreArms;
+  # B3: K3s's embedded registry mirror (Spegel) shares layers between nodes.
+  # It mirrors the registries in registries.yaml, and is on for the whole
+  # cluster once the server enables it.
+  p2p = cfg.arm == "lrscheduler-p2p";
 
   registryPort =
     if cfg.registry == null then null else lib.toInt (lib.last (lib.splitString ":" cfg.registry));
@@ -53,6 +57,7 @@ in
         [
           "vanilla"
           "lrscheduler"
+          "lrscheduler-p2p"
         ]
         ++ hostStoreArms
       );
@@ -136,6 +141,11 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        # Spegel is a containerd mirror; cri-dockerd pulls without one.
+        assertion = p2p -> cfg.runtime == "containerd";
+        message = "k3snix.node: lrscheduler-p2p needs the containerd runtime";
+      }
+      {
         assertion = cfg.role == "agent" -> cfg.serverAddr != "";
         message = "k3snix.node: an agent needs serverAddr";
       }
@@ -166,7 +176,8 @@ in
       extraFlags = [
         "--flannel-iface=${cfg.privateInterface}"
       ]
-      ++ lib.optional (cfg.runtime == "docker") "--docker";
+      ++ lib.optional (cfg.runtime == "docker") "--docker"
+      ++ lib.optional (p2p && cfg.role == "server") "--embedded-registry";
       # Nothing is evicted during a run: the harness resets the stores and
       # image caches between runs (#60), so the kubelet must not remove
       # baseline images mid-run while nix keeps every store path. Image GC
@@ -287,8 +298,10 @@ in
           10250 # kubelet
           9860 # k3snix agent: peer cache and missing_bytes
         ]
-        ++ lib.optional (cfg.role == "server") 6443
-        ++ lib.optional (registryPort != null) registryPort;
+        # Spegel serves layers to peers from each node's supervisor port.
+        ++ lib.optional (cfg.role == "server" || p2p) 6443
+        ++ lib.optional (registryPort != null) registryPort
+        ++ lib.optional p2p 5001; # Spegel: peer discovery and layers
         allowedUDPPorts = [ 8472 ]; # flannel VXLAN
       };
     };

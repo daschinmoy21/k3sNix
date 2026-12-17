@@ -77,7 +77,7 @@ STATES = {"churn": {"skew"}, "dense": {"skew"}, "sharing": {"sharing"},
 MIN_RUNS = 5  # repetitions per cell, spec.md section 6.4
 B_ORDER = ["B0", "B1", "B2", "B3", "B4", "B5", "B5s"]
 RUN_KEYS = {
-    "cluster": str, "nodes": list, "rtt_ms": "num", "bandwidth_mbps": "num",
+    "cluster": str, "nodes": list, "rtt_ms": "num?", "bandwidth_mbps": "num?",
     "runtime": str, "arm": str, "b": str, "workloads": str, "scenario": str,
     "store_state": str, "shaped_mbps": "num?", "gap_s": "num?", "replicas": "int?", "repetition": int, "seed": int,
     "commit": str,

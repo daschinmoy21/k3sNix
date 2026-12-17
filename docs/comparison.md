@@ -279,12 +279,14 @@ Sizes are compared two ways:
 
 ### The path-less layer
 
-`buildLayeredImage` always adds one *customisation layer*. With no contents
-it is an empty directory: 10,240 bytes raw and 101 bytes gzipped, and the same
-diffID (`sha256:f003e077…`) in every image. `Check` verifies that it really is
-the same everywhere. It carries no workload content, but if it were counted,
-the unrelated pair would look 12% shared and a hello node would get coarse-layer
-credit for churn. It is therefore left out of the OCI rows and reported
+`buildLayeredImage` always adds one *customisation layer*. Here it holds only
+`/k3snix-sleep`, a 13 KB static binary the benchmark harness runs as every OCI
+pod's command (#59): 20,480 bytes raw, about 2.5 KB gzipped, and the same
+diffID (`sha256:88a6c1e4…`) in every image. The tables above were measured
+before it was added, when the layer was an empty directory (10,240 bytes raw,
+101 gzipped). `Check` verifies that it really is the same everywhere. It
+carries no workload content, but if it were counted, the unrelated pair would
+look partly shared and a hello node would get coarse-layer credit for churn. It is therefore left out of the OCI rows and reported
 separately as per-image overhead. The live check does count it, and confirms
 that a node which holds any image does not fetch it again.
 

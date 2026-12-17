@@ -52,7 +52,7 @@ install guide is empty) and works with containerd only.
 | B0 | `vanilla` (coarse images) | default kube-scheduler (includes ImageLocality) | single-layer OCI images | containerd, docker |
 | B1 | `vanilla` (fine images) | default kube-scheduler | layered OCI images | containerd, docker |
 | B2 | `lrscheduler` | LRScheduler, reimplemented | layered OCI images | containerd, docker |
-| B3 | `lrscheduler-p2p` (planned, #88) | LRScheduler, reimplemented | layered OCI images, layers shared between nodes (K3s embedded registry mirror) | containerd |
+| B3 | `lrscheduler-p2p` | LRScheduler, reimplemented | layered OCI images, layers shared between nodes (K3s embedded registry mirror) | containerd |
 | B4 | `default-hoststore` | default kube-scheduler | host store | containerd, docker |
 | B5 | `k3snix` | k3snix extender | host store | containerd, docker |
 | B5s | `k3snix-snapshotter` | k3snix extender | nix-snapshotter | containerd |
@@ -61,8 +61,13 @@ The B numbers are the baselines of [spec.md](./spec.md#5-baselines). B0 and
 B1 are one arm, `vanilla`, run at the two image granularities. The harness
 names a run by arm and granularity, and the report names it by B number. B3
 needs a peer layer cache for OCI. K3s ships one, the embedded registry mirror
-(Spegel). It works through containerd only, so B3 has no docker run. B3 is
-not built yet: it is not a node arm, and the mirror is not set up (#88).
+(Spegel). It works through containerd only, so B3 has no docker run. The
+`lrscheduler-p2p` arm starts the K3s server with `--embedded-registry`, and
+every node mirrors the in-cluster registry through it (#88). Nodes find each
+other on port 5001 and fetch layers from each other's K3s supervisor on
+6443, so both are open between all nodes on that arm. The mirror is
+on for the whole cluster, so B3 runs on a cluster of its own: the harness's
+cluster file says `"p2p": true` there, and runs only B3 on it.
 
 `default-hoststore` separates the two effects: `k3snix` against it is the gain
 from placement, and it against `vanilla` is the gain from delivery. Without it
@@ -171,7 +176,8 @@ granularities:
 
 Both are `nix/images.nix`, `.#ociImages.<granularity>.<label>`. Besides the
 store paths, each image has one customisation layer, which is identical in
-every image. The server serves them from an in-cluster registry
+every image and holds `/k3snix-sleep`, the static binary OCI pods run, since
+most closures have no program of their own. The server serves them from an in-cluster registry
 (`k3snix.node.serveRegistry`): `docker-registry` on its private address,
 which `k3snix-registry-push` fills with `k3snix-oci/<label>:<granularity>`
 for every closure at boot.
@@ -309,6 +315,29 @@ node, and the trace schedules what follows:
 
 The seed draws only the gaps between pods, so every arm replays the same
 labels in the same order.
+
+`hack/harness.py` runs it all. `run` does one run: one arm and granularity on
+one scenario. It resets every node (`k3snix-store-state reset`, then an agent
+restart), sets up the store state (skew by deploying the seed label through
+the arm under test, the others by seeding one worker the seed picks, the same
+for every arm), saves a snapshot of every node, replays the trace, and writes
+the result file once every pod is Ready or the timeout passes. `campaign`
+runs every arm the runtime has (or the `--arm` ones) for each scenario and
+repetition, with the arm order shuffled per repetition from the seed.
+Clusters are described by a small JSON file (nodes, SSH addresses, registry,
+catalog, workload set; see the script's help). The cluster must already run
+the k3snix components and LRScheduler (`deploy/32-lrscheduler.yaml`, image
+`.#imageLrscheduler`).
+
+Host-store pods run `sleep` from the preloaded `k3snix:nix` image with the
+closure fetched by the agent; OCI pods run `/k3snix-sleep` from their own
+image. Times are taken by polling the API server every 0.25 s from each pod's
+submission. Byte counts come from the host-store pods' fetch replies; the OCI
+arms' bytes and the cluster metrics stay null until #64 attributes the
+registry's transfers. `nix build .#tests.cluster-containerd -L` (and
+`-docker`) runs churn once on every arm with the CI fixtures, and
+`nix build .#tests.p2p -L` runs it on B3, after checking that a worker pulls
+an image from its peer while the registry is stopped.
 
 ## Run plan
 
