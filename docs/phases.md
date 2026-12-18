@@ -162,10 +162,11 @@ Box 6, benchmark. Build items:
       predicted versus fetched missing bytes, time-to-ready p50, p95, and p99,
       schedule latency, warm-node CPU, cache-hit ratio, and disk bytes in
       `/nix/store` versus the containerd content store
-- [ ] Deterministic traces: version churn, cross-application sharing, unrelated
-      closures, and a pod burst
-- [ ] Result schema and table generator, randomized backend order, and repeated
-      runs with reported dispersion
+- [x] Deterministic traces: version churn, cross-application sharing, unrelated
+      closures, and a pod burst (`hack/trace.py`)
+- [x] Result schema and table generator with dispersion across repeats
+      (`hack/results.py`)
+- [ ] Randomized backend order and repeated runs (#59)
 - [ ] Crossover sweeps against B2 and B4 that name the region where store-path
       scoring wins and the region where it does not
 

@@ -3,7 +3,7 @@
 # commands, so any CI failure reproduces locally with the same line.
 #
 #   hack/test unit           gofmt, go vet, go test (-race when cgo works)
-#   hack/test scripts        shell syntax, workflow-side Python tests
+#   hack/test scripts        shell syntax, workflow-side and results Python tests
 #   hack/test k3d            three-node k3d smoke (needs Docker)
 #   hack/test bench          production-like workloads on k3d (Docker or
 #                            rootless Podman; K3SNIX_WORKLOAD_SET=large)
@@ -58,6 +58,7 @@ scripts() {
     bash -n "$f"
   done
   python3 -I hack/compare_runs_test.py
+  python3 -I hack/results_test.py
 }
 
 vm_list() {
