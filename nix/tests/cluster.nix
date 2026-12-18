@@ -20,6 +20,9 @@
 #     nix-collect-garbage, and deleting those pods lets it collect hello.
 #     Only hello tests the roots: every node's system closure roots
 #     coreutils anyway
+#   - k3snix-store-state (#60) resets every worker to cold, re-pushes a
+#     deleted image to the registry, seeds a closure and an image, and
+#     snapshots what a real deploy (skew) leaves behind
 #
 #   nix build .#tests.cluster-containerd -L
 #   nix build .#tests.cluster-docker -L
@@ -356,5 +359,55 @@ pkgs.testers.runNixOSTest {
                   f'      command: ["{hello_root}/bin/hello"]\n')
             wait_phase(f"oci-{g}")
             assert kubectl(f"logs oci-{g}").strip() == "Hello, world!"
+
+    roots_of = {l: m["root"] for l, m in manifests.items()}
+
+    def snapshot(w):
+        s = json.loads(workers[w].succeed("k3snix-store-state snapshot"))
+        assert s["node"] == w and s["runtime"] == runtime, s
+        return {l for l, r in roots_of.items() if r in s["store_paths"]}, s["images"]
+
+    def reset_all():
+        kubectl("delete pod --all --wait=true")
+        for m in [server, *workers.values()]:
+            m.succeed("k3snix-store-state reset")
+        # A restarted agent forgets the paths it held, and its NAR cache.
+        kubectl("-n k3snix rollout restart ds/k3snix-agent")
+        server.wait_until_succeeds("kubectl -n k3snix rollout status ds/k3snix-agent --timeout=10s", timeout=300)
+        for w in workers:
+            assert snapshot(w) == (set(), []), (w, snapshot(w))
+            # No unnamed image keeps a baseline image's layers.
+            if runtime == "docker":
+                assert workers[w].succeed("docker images -q --filter dangling=true").strip() == "", w
+
+    with subtest("store state: reset makes every worker cold and refills the registry"):
+        accept = "application/vnd.docker.distribution.manifest.v2+json"
+        url = f"http://{registry}/v2/k3snix-oci/share-a/manifests/fine"
+        digest = server.succeed(
+            f"curl -sSfI -H 'Accept: {accept}' {url} | tr -d '\\r' | sed -n 's/^docker-content-digest: //Ip'").strip()
+        server.succeed(f"curl -sSf -X DELETE http://{registry}/v2/k3snix-oci/share-a/manifests/{digest}")
+        server.fail(f"curl -sSf -H 'Accept: {accept}' {url}")
+        print(workers[cold].succeed("k3snix-store-state snapshot"))
+        assert snapshot(cold)[1], "the oci pods should have left images on the cold worker"
+        reset_all()
+        server.succeed(f"curl -sSf -H 'Accept: {accept}' {url}")
+
+    with subtest("store state: seeding a closure and an image"):
+        print(workers["worker2"].succeed(f"k3snix-store-state seed-closure {placed_root}"))
+        workers["worker3"].succeed("k3snix-store-state seed-image share-a fine")
+        assert snapshot("worker1") == (set(), [])
+        assert snapshot("worker2") == ({"unrelated-b"}, []), snapshot("worker2")
+        assert snapshot("worker3") == (set(), [f"{registry}/k3snix-oci/share-a:fine"]), snapshot("worker3")
+
+    with subtest("store state: skew is what a real deploy leaves behind"):
+        reset_all()
+        run_pod("skew-v1", canary_root, ["/bin/bash", "-c", "true"], "k3snix")
+        wait_phase("skew-v1")
+        node = pod_node("skew-v1")
+        kubectl("delete pod skew-v1 --wait=true")
+        workers[node].wait_until_succeeds(f"test -z \"$(ls {roots})\"", timeout=120)
+        for w in workers:
+            assert snapshot(w) == ({"unrelated-a"} if w == node else set(), []), (w, snapshot(w))
+        reset_all()
   '';
 }

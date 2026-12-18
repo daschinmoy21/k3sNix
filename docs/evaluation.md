@@ -224,7 +224,31 @@ Rules:
 - GCP clusters are created by script and deleted after each session. No spot
   VMs for measured runs.
 - Between runs, node stores, runtime image stores, and the registry are reset
-  to the scenario's starting state.
+  to the scenario's starting state with `k3snix-store-state`
+  (`nix/store-state.nix`), which every node has on its path. The harness runs
+  it as root on each node:
+
+  1. Delete the workload pods, then `k3snix-store-state reset` on every node.
+     It removes the agent's GC roots, runs `nix-collect-garbage`, removes
+     every baseline image from the runtime, and, on the registry node,
+     pushes back any image the registry lost. Then restart the agent
+     DaemonSet, so no agent scores or serves a path it no longer holds.
+  2. Seed the state. warm, sharing and unrelated put the scenario's seed
+     label on one node: `seed-closure ROOT` fetches it through that node's
+     agent on the host-store arms, and `seed-image LABEL GRANULARITY` pulls
+     its image on the OCI arms. skew is a real deploy instead: the v1 label
+     runs as a pod through the arm under test, and once it is Ready the pod
+     is deleted. Nothing is collected during a run, so its node keeps the
+     paths or image.
+     Seeding moves bytes that the agents and the registry count, so the
+     harness reads every counter after seeding and reports only what changed
+     during the trace.
+  3. `k3snix-store-state snapshot` on every node prints JSON: the node, arm,
+     runtime, a UTC timestamp, the store paths outside the node's system
+     closure and the baseline images it holds. The harness saves one per
+     node beside the run's result file.
+
+  `nix build .#tests.cluster-containerd -L` (and `-docker`) checks each step.
 
 The flake is `x86_64-linux` only, so every node is x86-64.
 

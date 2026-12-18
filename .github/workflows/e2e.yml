@@ -310,12 +310,20 @@ jobs:
         id: compare
         run: |
           set +e
+          # Only the VM suite ran and it writes no metrics: nothing to compare.
+          if [ -z "$(find head -name 'metrics-*.json' 2>/dev/null)" ]; then
+            echo "No suite in this run wrote metrics; nothing to compare." >>"$GITHUB_STEP_SUMMARY"
+            echo "skip=1" >>"$GITHUB_OUTPUT"
+            echo "status=0" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
           args=()
           [ "$ALLOW" = true ] && args+=(--allow-regressions)
           python3 -I hack/compare-runs.py --base base --head head --out comment.md "${args[@]}"
           echo "status=$?" >>"$GITHUB_OUTPUT"
           cat comment.md >>"$GITHUB_STEP_SUMMARY"
       - name: update PR comment
+        if: steps.compare.outputs.skip != '1'
         run: |
           marker='<!-- k3snix-metrics -->'
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
