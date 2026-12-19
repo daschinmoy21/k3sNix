@@ -226,6 +226,8 @@ run.
 - The `gcp` bandwidth sweep shapes inter-node links with `tc` from 0 to
   30 Mbps (the paper's range), on the churn and sharing scenarios.
 - Traces are deterministic: the same seed produces the same pod sequence.
+  Repetition R of a campaign seeded N uses seed N*1000+R, shared by every
+  arm within it, so repetitions vary the trace as well as the cluster.
 
 ### 6.5 Metrics
 

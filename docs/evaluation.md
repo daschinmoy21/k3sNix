@@ -66,8 +66,9 @@ needs a peer layer cache for OCI. K3s ships one, the embedded registry mirror
 every node mirrors the in-cluster registry through it (#88). Nodes find each
 other on port 5001 and fetch layers from each other's K3s supervisor on
 6443, so both are open between all nodes on that arm. The mirror is
-on for the whole cluster, so B3 runs on a cluster of its own: the harness's
-cluster file says `"p2p": true` there, and runs only B3 on it.
+on for the whole cluster, so B3 runs on a cluster of its own, and the
+harness runs only B3 where every node's `k3snix.io/arm` label says
+`lrscheduler-p2p`.
 
 `default-hoststore` separates the two effects: `k3snix` against it is the gain
 from placement, and it against `vanilla` is the gain from delivery. Without it
@@ -318,21 +319,29 @@ labels in the same order.
 
 `hack/harness.py` runs it all. `run` does one run: one arm and granularity on
 one scenario. It resets every node (`k3snix-store-state reset`, then an agent
-restart), sets up the store state (skew by deploying the seed label through
+restart on host-store nodes), sets up the store state (skew by deploying the seed label through
 the arm under test, the others by seeding one worker the seed picks, the same
 for every arm), saves a snapshot of every node, replays the trace, and writes
 the result file once every pod is Ready or the timeout passes. `campaign`
-runs every arm the runtime has (or the `--arm` ones) for each scenario and
-repetition, with the arm order shuffled per repetition from the seed.
-Clusters are described by a small JSON file (nodes, SSH addresses, registry,
-catalog, workload set; see the script's help). The cluster must already run
+runs every arm the cluster supports (or the `--arm` ones) for each scenario
+and repetition, with the arm order shuffled per repetition. Repetition R uses
+seed `N*1000+R`, so repetitions differ in their gaps and seeded worker while
+every arm within one sees the same; `--store-state` applies to burst runs
+only. Which arms a cluster supports comes from its nodes' `k3snix.io/arm`
+labels, which must all be of one kind: host-store nodes run every arm but B3,
+`vanilla` or `lrscheduler` nodes run B0 to B2, and `lrscheduler-p2p` nodes
+run B3. Clusters are described by a small JSON file (nodes, SSH addresses,
+registry, catalog, workload set, measured RTT and bandwidth; see the
+script's help). The cluster must already run
 the k3snix components and LRScheduler (`deploy/32-lrscheduler.yaml`, image
 `.#imageLrscheduler`).
 
 Host-store pods run `sleep` from the preloaded `k3snix:nix` image with the
 closure fetched by the agent; OCI pods run `/k3snix-sleep` from their own
-image. Times are taken by polling the API server every 0.25 s from each pod's
-submission. Byte counts come from the host-store pods' fetch replies; the OCI
+image. Each pod is timed from just before its request; pods due together, as
+in a burst, go in one request so they reach the scheduler at once. Changes are
+stamped as a `kubectl get -w` stream delivers them (the VM tests, which reach
+the API through the test driver, poll instead). Byte counts come from the host-store pods' fetch replies; the OCI
 arms' bytes and the cluster metrics stay null until #64 attributes the
 registry's transfers. `nix build .#tests.cluster-containerd -L` (and
 `-docker`) runs churn once on every arm with the CI fixtures, and

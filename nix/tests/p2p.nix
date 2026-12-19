@@ -54,6 +54,7 @@ let
       virtualisation.memorySize = if role == "server" then 2048 else 1536;
       virtualisation.cores = 2;
       environment.systemPackages = [
+        pkgs.bc
         pkgs.curl
         pkgs.jq
       ];
@@ -107,7 +108,22 @@ pkgs.testers.runNixOSTest {
           for w in workers.values():
               w.succeed("k3snix-store-state reset")
 
+      with subtest("a reset node's stale advertisement costs a pull little"):
+          # Both workers just removed share-a, but Spegel's records of it can
+          # outlive that, so a pull may ask a peer first. Compare it with an
+          # image no node ever held.
+          def pull_s(label):
+              t = worker2.succeed(
+                  f"s=$(date +%s.%N); k3s crictl pull {registry}/k3snix-oci/{label}:fine >/dev/null;"
+                  " echo $(date +%s.%N) - $s | bc")
+              return float(t)
+          stale, fresh = pull_s("share-a"), pull_s("unrelated-a")
+          print(f"pull after reset: {stale:.2f} s; never held: {fresh:.2f} s")
+          assert stale < fresh + 2, (stale, fresh)
+          for w in workers.values():
+              w.succeed("k3snix-store-state reset")
+
       with subtest("harness: churn on B3, coarse and fine"):
-          run_harness(server, workers, "containerd", registry, {}, p2p=True)
+          run_harness(server, workers, "containerd", registry, {})
     '';
 }

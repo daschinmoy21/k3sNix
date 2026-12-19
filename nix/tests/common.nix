@@ -62,7 +62,7 @@
 
   # Apart, since pythonHelpers needs the origin VM, which the P2P test has not.
   harnessHelpers = ''
-    def run_harness(server, workers, runtime, registry, manifests, p2p=False):
+    def run_harness(server, workers, runtime, registry, manifests):
         # hack/harness.py (#59): churn once on every arm the cluster runs,
         # with the CI workloads; every pod must get Ready.
         import runpy, shlex, tempfile, types
@@ -79,13 +79,12 @@
         vms = {"server": server, **workers}
         spec = {"name": "local", "runtime": runtime, "workloads": "ci", "registry": registry,
                 "catalog": "-", "rtt_ms": None, "bandwidth_mbps": None, "shaped_mbps": None,
-                "p2p": p2p,
                 "nodes": [{"name": "server", "ssh": "-", "cpus": 2, "memory_mib": 2048, "worker": False}]
                 + [{"name": w, "ssh": "-", "cpus": 2, "memory_mib": 1536, "worker": True} for w in workers]}
         cluster = harness.Cluster(spec, vm_kubectl, lambda n, cmd: vms[n["name"]].succeed(cmd))
         cluster._manifests = manifests
         out = tempfile.mkdtemp()
-        runs = harness.plan(["churn"], 1, 7, runtime, p2p=p2p)
+        runs = harness.plan(["churn"], 1, 7, runtime, kind=cluster.kind())
         assert runs, "no arm to run"
         for arm, g, scenario, rep in runs:
             print(harness.run(cluster, arm, g, scenario, 7, rep, gap=1.0, out=out, timeout=300,

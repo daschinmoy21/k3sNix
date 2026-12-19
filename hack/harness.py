@@ -10,26 +10,34 @@
 
 One run is one arm (and granularity) on one scenario (spec.md 6.4):
   1. reset: delete the harness's pods, `k3snix-store-state reset` on every
-     node, and restart the agents (#60; not on a P2P cluster, which has none);
+     node, and restart the agents on a host-store cluster (#60);
   2. set up the store state: skew deploys the seed label as a real pod
      through the arm and deletes it; sharing, unrelated and a warm burst
      seed it on one worker, chosen by the seed so every arm gets the same;
   3. snapshot every node's store into DIR/snapshots/RUN/;
-  4. replay hack/trace.py's trace and wait until every pod is Ready;
+  4. replay hack/trace.py's trace and wait until every pod is Ready: pods
+     due together (a burst) go in one request, each is timed from just
+     before it, and changes are stamped as a `kubectl get -w` stream
+     delivers them;
   5. write DIR/RUN.json in the k3snix-result/1 schema (hack/results.py).
 
 campaign runs every arm the cluster supports, or the --arm ones, for each
-scenario and repetition, in an order shuffled per repetition from the seed.
-K3s's embedded registry mirror is cluster-wide, so B3 (lrscheduler-p2p)
-needs a cluster of its own ("p2p": true, nodes with that arm) and runs
-alone there; every other arm needs "p2p": false.
+scenario and repetition, in an order shuffled per repetition. Repetition R
+uses seed N*1000+R for its trace and seeded worker, the same for every arm.
+--store-state applies to burst only.
+
+Which arms a cluster supports comes from its nodes' k3snix.io/arm labels
+(nix/node.nix), which must all be of one kind: host-store nodes run every
+arm but B3; vanilla or lrscheduler nodes run the OCI arms B0 to B2; and
+lrscheduler-p2p nodes, whose embedded registry mirror is cluster-wide, run
+B3 alone.
 
 CLUSTER.json, for a cluster that already runs the k3snix components and
 LRScheduler (deploy/):
   {"name", "runtime" (containerd|docker), "workloads" (bench|ci),
    "registry" (host:port), "catalog" (directory of <label>.json manifests),
-   "rtt_ms", "bandwidth_mbps", "shaped_mbps" (null: unshaped),
-   "p2p" (true: K3s's embedded registry mirror is on, nix/node.nix),
+   "rtt_ms", "bandwidth_mbps" (measured; null only for the "local" test
+   cluster), "shaped_mbps" (null: unshaped),
    "nodes": [{"name", "ssh" (user@host), "cpus", "memory_mib",
               "worker" (true: runs workload pods)}]}
 kubectl uses the usual KUBECONFIG. Byte counts come from each host-store
@@ -41,10 +49,12 @@ library only; run it with python3 -I.
 import argparse
 import json
 import os
+import queue
 import random
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +66,9 @@ HOST_STORE = {"k3snix", "default-hoststore"}
 P2P = "lrscheduler-p2p"
 SCHEDULER = {"k3snix": "k3snix", "default-hoststore": "default-scheduler",
              "vanilla": "default-scheduler", "lrscheduler": "lrscheduler", P2P: "lrscheduler"}
+# What each kind of node runs: host-store nodes have the agent and the
+# registry; OCI nodes only the registry; P2P nodes the cluster-wide mirror.
+ARMS_ON = {"hoststore": set(SCHEDULER) - {P2P}, "oci": {"vanilla", "lrscheduler"}, "p2p": {P2P}}
 LABEL = "k3snix.io/bench"
 POLL_S = 0.25
 
@@ -65,7 +78,7 @@ class Cluster:
     node_exec(node, command) return stdout and raise on failure."""
 
     KEYS = {"name", "runtime", "workloads", "registry", "catalog", "rtt_ms", "bandwidth_mbps",
-            "shaped_mbps", "p2p", "nodes"}
+            "shaped_mbps", "nodes"}
     NODE_KEYS = {"name", "ssh", "cpus", "memory_mib", "worker"}
 
     def __init__(self, spec, kubectl=None, node_exec=None):
@@ -75,7 +88,11 @@ class Cluster:
                     for k in sorted(self.NODE_KEYS - n.keys())]
         if missing:
             raise ValueError(f"cluster file: missing {', '.join(missing)} (use null for unmeasured values)")
+        if spec["name"] != results.LOCAL and (spec["rtt_ms"] is None or spec["bandwidth_mbps"] is None):
+            raise ValueError("cluster file: rtt_ms and bandwidth_mbps must be measured (spec.md 6.5)")
         self.spec = spec
+        # A watch needs a real kubectl; adapters (the VM test) are polled.
+        self.watch = _Watch if kubectl is None else None
         self.kubectl = kubectl or _kubectl
         self.node_exec = node_exec or _ssh
         self.workers = sorted(n["name"] for n in spec["nodes"] if n.get("worker"))
@@ -90,6 +107,47 @@ class Cluster:
     def store_state(self, node, *args):
         return self.node_exec(node, shlex.join(["k3snix-store-state", *args]))
 
+    def kind(self):
+        """hoststore, oci or p2p, from every node's k3snix.io/arm label."""
+        arms = self.kubectl(["get", "nodes", "-o",
+                             r"jsonpath={.items[*].metadata.labels.k3snix\.io/arm}"]).split()
+        kinds = {"p2p" if a == P2P else "hoststore" if a in HOST_STORE else "oci" for a in arms}
+        # An unlabelled node prints nothing, so count them too.
+        if len(arms) != len(self.spec["nodes"]) or len(kinds) != 1:
+            raise ValueError(f"every node needs a k3snix.io/arm label of one kind; "
+                             f"{len(self.spec['nodes'])} nodes have {sorted(arms)}")
+        return kinds.pop()
+
+
+class _Watch:
+    """`kubectl get pods -w` in a thread; each change stamped as it arrives."""
+
+    def __init__(self, selector):
+        self.proc = subprocess.Popen(["kubectl", "get", "pods", "-l", selector, "-w", "-o", "json"],
+                                     stdout=subprocess.PIPE, text=True)
+        self.events = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        buf = []
+        for line in self.proc.stdout:
+            buf.append(line)
+            if line.rstrip() == "}":  # kubectl ends each object at column 0
+                self.events.put((time.monotonic(), json.loads("".join(buf))))
+                buf = []
+
+    def __call__(self):
+        out = []
+        while not self.events.empty():
+            out.append(self.events.get())
+        if not out and self.proc.poll() is not None:
+            raise RuntimeError(f"kubectl watch ended with status {self.proc.returncode}")
+        return out
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait()
+
 
 def _kubectl(args, stdin=None):
     return subprocess.run(["kubectl", *args], input=stdin, capture_output=True, text=True,
@@ -101,27 +159,26 @@ def _ssh(node, command):
                           check=True).stdout
 
 
-def variants(runtime, arms=None, p2p=False):
+def variants(runtime, arms=None, kind="hoststore"):
     """Every (arm, granularity) to run: the arms of results.ARMS that run on
-    runtime, exist yet and match the cluster's p2p, or the given ones."""
+    runtime and on this kind of cluster, or the given ones."""
     out = []
     for arm, grans in results.ARMS.items():
         if arms and arm not in arms:
             continue
-        if arm not in SCHEDULER or (arm in results.CONTAINERD_ONLY and runtime != "containerd") \
-                or (arm == P2P) != p2p:
+        if arm not in ARMS_ON[kind] or (arm in results.CONTAINERD_ONLY and runtime != "containerd"):
             continue
         out += [(arm, g) for g in grans]
     return out
 
 
-def plan(scenarios, repetitions, seed, runtime, arms=None, p2p=False):
+def plan(scenarios, repetitions, seed, runtime, arms=None, kind="hoststore"):
     """The campaign's runs in order: per repetition and scenario, every
     variant once, shuffled with a generator seeded by seed and repetition."""
     runs = []
     for rep in range(1, repetitions + 1):
         for scenario in scenarios:
-            order = variants(runtime, arms, p2p)
+            order = variants(runtime, arms, kind)
             random.Random(f"{seed}:{rep}:{scenario}").shuffle(order)
             runs += [(arm, g, scenario, rep) for arm, g in order]
     return runs
@@ -161,41 +218,57 @@ def _ready(pod):
                for c in pod.get("status", {}).get("conditions", []))
 
 
-def run_pods(cluster, arm, granularity, steps, run_id, timeout, clock=time.monotonic,
+def run_pods(cluster, arm, granularity, steps, run_id, timeout, watch=None, clock=time.monotonic,
              sleep=time.sleep):
-    """Submit steps at their times and poll until every pod is Ready or the
-    timeout after the last submission passes. Returns {pod: (node,
-    scheduling_s, ready_s)} measured from each pod's submission."""
+    """Submit steps at their times and follow them until every pod is Ready
+    or the timeout after the last submission passes, through watch if given
+    (already live, so its start-up delays no pod) or by polling. Returns
+    {pod: (node, scheduling_s, ready_s)} measured from just before each
+    pod's request."""
+    selector = f"{LABEL}-run={run_id}"
     start = clock()
     submitted, seen = {}, {}
     pending = sorted(steps, key=lambda s: s["at"])
     deadline = None
     while True:
-        now = clock() - start
-        while pending and pending[0]["at"] <= now:
-            s = pending.pop(0)
+        due = []
+        while pending and pending[0]["at"] <= clock() - start:
+            due.append(pending.pop(0))
+        if due:
+            # One request for all that are due, so a burst reaches the
+            # scheduler together rather than one placed pod at a time.
+            items = [json.loads(pod_manifest(cluster, s["pod"], arm, granularity, s["label"], run_id))
+                     for s in due]
+            t = clock()
             cluster.kubectl(["apply", "-f", "-"],
-                            pod_manifest(cluster, s["pod"], arm, granularity, s["label"], run_id))
-            submitted[s["pod"]] = clock()
-            seen[s["pod"]] = [None, None, None]
+                            json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            for s in due:
+                submitted[s["pod"]] = t
+                seen[s["pod"]] = [None, None, None]
         if not pending and deadline is None:
             deadline = clock() + timeout
-        pods = json.loads(cluster.kubectl(["get", "pods", "-l", f"{LABEL}-run={run_id}", "-o", "json"]))
-        t = clock()
-        for p in pods["items"]:
+        if watch:
+            events = watch()
+        else:
+            # Polled: stamp with the middle of the request.
+            t0 = clock()
+            items = json.loads(cluster.kubectl(["get", "pods", "-l", selector, "-o", "json"]))["items"]
+            t = (t0 + clock()) / 2
+            events = [(t, p) for p in items]
+        for t, p in events:
             name = p["metadata"]["name"]
             if name not in seen:
                 continue
             node = p["spec"].get("nodeName")
             if node and seen[name][0] is None:
-                seen[name][0], seen[name][1] = node, round(t - submitted[name], 3)
+                seen[name][0], seen[name][1] = node, round(max(t - submitted[name], 0), 3)
             if _ready(p) and seen[name][2] is None:
-                seen[name][2] = round(t - submitted[name], 3)
+                seen[name][2] = round(max(t - submitted[name], 0), 3)
         if not pending and all(v[2] is not None for v in seen.values()):
             break
         if deadline is not None and clock() > deadline:
             break
-        sleep(POLL_S)
+        sleep(0.02 if watch else POLL_S)
     return {k: tuple(v) for k, v in seen.items()}
 
 
@@ -203,11 +276,11 @@ def wait_ready(cluster, name, timeout=600):
     cluster.kubectl(["wait", "--for=condition=Ready", f"pod/{name}", f"--timeout={timeout}s"])
 
 
-def reset(cluster):
+def reset(cluster, kind):
     cluster.kubectl(["delete", "pods", "-l", f"{LABEL}=1", "--wait=true", "--ignore-not-found"])
     for n in cluster.spec["nodes"]:
         cluster.store_state(n, "reset")
-    if cluster.spec["p2p"]:
+    if kind != "hoststore":
         return
     # A restarted agent forgets the paths it held, and its NAR cache.
     cluster.kubectl(["-n", "k3snix", "rollout", "restart", "ds/k3snix-agent"])
@@ -250,8 +323,6 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
         gap=10.0, replicas=6, out=".", timeout=600, commit=None):
     if arm not in SCHEDULER:
         raise ValueError(f"{arm} is not runnable yet")
-    if (arm == P2P) != cluster.spec["p2p"]:
-        raise ValueError(f"{arm} cannot run on a cluster with p2p {cluster.spec['p2p']}")
     w = cluster.spec["workloads"]
     states = sorted(results.STATES[scenario])
     state = store_state or (states[0] if len(states) == 1 else "cold")
@@ -262,22 +333,25 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
         raise ValueError(f"{granularity!r} is not a granularity of {arm}")
     run_id = f"{scenario}-{b.lower()}-{arm}-{granularity or 'none'}-r{repetition}-s{seed}"
     steps = tr.trace(scenario, seed, gap, replicas, w)
-    # The mirror shares layers cluster-wide: a wrong "p2p" would skew B0-B3.
-    # Every node or none: only the server's --embedded-registry turns it on.
-    node_arms = cluster.kubectl(["get", "nodes", "-o",
-                                 r"jsonpath={.items[*].metadata.labels.k3snix\.io/arm}"]).split()
-    # An unlabelled node prints nothing, so count them too.
-    if len(node_arms) != len(cluster.spec["nodes"]) or any((a == P2P) != cluster.spec["p2p"] for a in node_arms):
-        raise ValueError(f"cluster file says p2p {cluster.spec['p2p']}, but the nodes run {sorted(set(node_arms))}")
+    # Last of the checks: the only one that asks the cluster.
+    kind = cluster.kind()
+    if arm not in ARMS_ON[kind]:
+        raise ValueError(f"{arm} does not run on a {kind} cluster (k3snix.io/arm labels)")
 
-    reset(cluster)
-    seed_state(cluster, arm, granularity, scenario, state, seed, run_id)
-    snaps = os.path.join(out, "snapshots", run_id)
-    os.makedirs(snaps, exist_ok=True)
-    for n in cluster.spec["nodes"]:
-        with open(os.path.join(snaps, f"{n['name']}.json"), "w") as fh:
-            fh.write(cluster.store_state(n, "snapshot"))
-    measured = run_pods(cluster, arm, granularity, steps, run_id, timeout)
+    # Started now, so it is live well before the first pod.
+    watch = cluster.watch(f"{LABEL}-run={run_id}") if cluster.watch else None
+    try:
+        reset(cluster, kind)
+        seed_state(cluster, arm, granularity, scenario, state, seed, run_id)
+        snaps = os.path.join(out, "snapshots", run_id)
+        os.makedirs(snaps, exist_ok=True)
+        for n in cluster.spec["nodes"]:
+            with open(os.path.join(snaps, f"{n['name']}.json"), "w") as fh:
+                fh.write(cluster.store_state(n, "snapshot"))
+        measured = run_pods(cluster, arm, granularity, steps, run_id, timeout, watch)
+    finally:
+        if watch:
+            watch.close()
 
     pods = []
     for s in steps:
@@ -353,14 +427,16 @@ def main(argv=None):
         print(run(cluster, a.arm, a.granularity, a.scenario, a.seed, a.repetition, a.store_state,
                   a.gap, a.replicas, a.out, a.timeout))
         return 0
-    runs = plan(a.scenario, a.repetitions, a.seed, cluster.spec["runtime"], a.arm, cluster.spec["p2p"])
+    kind = cluster.kind()
+    runs = plan(a.scenario, a.repetitions, a.seed, cluster.spec["runtime"], a.arm, kind)
     if not runs:
-        p.error("no --arm runs on this cluster (runtime, or p2p: B3 needs a cluster of its own)")
+        p.error(f"no --arm runs on this {kind} cluster on {cluster.spec['runtime']}")
     failed = 0
     for arm, g, scenario, rep in runs:
+        state = a.store_state if scenario == "burst" else None
         try:
-            print(run(cluster, arm, g, scenario, a.seed, rep, a.store_state, a.gap, a.replicas, a.out, a.timeout),
-                  flush=True)
+            print(run(cluster, arm, g, scenario, a.seed * 1000 + rep, rep, state, a.gap, a.replicas,
+                      a.out, a.timeout), flush=True)
         except Exception as e:  # one failed run does not stop the campaign
             failed += 1
             print(f"FAILED {arm} {g} {scenario} r{rep}: {e}", file=sys.stderr, flush=True)
