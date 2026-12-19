@@ -20,6 +20,8 @@
 #     nix-collect-garbage, and deleting those pods lets it collect hello.
 #     Only hello tests the roots: every node's system closure roots
 #     coreutils anyway
+#   - hack/harness.py (#59) runs churn once on every arm this runtime has
+#     (B0, B1, B2 coarse and fine, B4, B5), and every pod becomes Ready
 #   - k3snix-store-state (#60) resets every worker to cold, re-pushes a
 #     deleted image to the registry, seeds a closure and an image, and
 #     snapshots what a real deploy (skew) leaves behind
@@ -30,6 +32,7 @@
   pkgs,
   k3snix,
   imageNix,
+  imageLrscheduler,
   closures,
   nodeModule,
   runtime,
@@ -85,6 +88,7 @@ let
       services.k3s.images = lib.mkIf (runtime == "containerd") [
         airgap
         imageNix
+        imageLrscheduler
         schedulerImage
       ];
       # K3s imports airgap images into its own containerd only.
@@ -102,6 +106,7 @@ let
         script = ''
           zstd -dc ${airgap} | docker load
           docker load -i ${imageNix}
+          docker load -i ${imageLrscheduler}
           docker load -i ${schedulerImage}
         '';
       };
@@ -127,6 +132,7 @@ pkgs.testers.runNixOSTest {
       environment.etc."k3snix/agent.yaml".source = ../../deploy/nix-node/10-agent-daemonset.yaml;
       environment.etc."k3snix/extender.yaml".source = ../../deploy/30-extender.yaml;
       environment.etc."k3snix/scheduler.yaml".source = ../../deploy/31-scheduler.yaml;
+      environment.etc."k3snix/lrscheduler.yaml".source = ../../deploy/32-lrscheduler.yaml;
       environment.etc."k3snix/pod.yaml".source = ../../deploy/examples/hello-hoststore.yaml;
     };
     worker1 = k3sNode "agent";
@@ -136,6 +142,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     ${common.pythonHelpers}
+    ${common.harnessHelpers}
     import re
 
     runtime = "${runtime}"
@@ -201,8 +208,12 @@ pkgs.testers.runNixOSTest {
               .replace("- -agent-timeout=500ms\n", "- -agent-timeout=500ms\n            - -scale-bytes=0\n"))
         apply(re.sub(r"image: registry.k8s.io/kube-scheduler:\S+", "image: registry.k8s.io/kube-scheduler:v1.36.4",
                      server.succeed("cat /etc/k3snix/scheduler.yaml")))
+        lr = server.succeed("cat /etc/k3snix/lrscheduler.yaml")
+        assert "value: REGISTRY" in lr, "lrscheduler manifest changed"
+        apply(lr.replace("value: REGISTRY", f"value: {ips['server']}:5000"))
         for what in ["-n kube-system deployment/coredns", "-n k3snix ds/k3snix-agent",
-                     "-n k3snix deployment/k3snix-extender", "-n k3snix deployment/k3snix-scheduler"]:
+                     "-n k3snix deployment/k3snix-extender", "-n k3snix deployment/k3snix-scheduler",
+                     "-n k3snix deployment/lrscheduler"]:
             server.wait_until_succeeds(f"kubectl rollout status {what} --timeout=10s", timeout=600)
         server.wait_until_succeeds("kubectl get serviceaccount default")
 
@@ -408,6 +419,10 @@ pkgs.testers.runNixOSTest {
         workers[node].wait_until_succeeds(f"test -z \"$(ls {roots})\"", timeout=120)
         for w in workers:
             assert snapshot(w) == ({"unrelated-a"} if w == node else set(), []), (w, snapshot(w))
+        reset_all()
+
+    with subtest("harness: churn once on every arm"):
+        run_harness(server, workers, runtime, registry, manifests)
         reset_all()
   '';
 }

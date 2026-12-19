@@ -74,10 +74,11 @@ OCI_ARMS = {a for a, g in ARMS.items() if None not in g}
 # warm is one node holding the closure being scheduled, so only for burst.
 STATES = {"churn": {"skew"}, "dense": {"skew"}, "sharing": {"sharing"},
           "unrelated": {"unrelated"}, "burst": {"cold", "warm"}}
-MIN_RUNS = 5  # repetitions per cell, spec.md section 6.4
+MIN_RUNS = 5
+LOCAL = "local"  # the VM test cluster: no measured RTT or bandwidth  # repetitions per cell, spec.md section 6.4
 B_ORDER = ["B0", "B1", "B2", "B3", "B4", "B5", "B5s"]
 RUN_KEYS = {
-    "cluster": str, "nodes": list, "rtt_ms": "num", "bandwidth_mbps": "num",
+    "cluster": str, "nodes": list, "rtt_ms": "num?", "bandwidth_mbps": "num?",
     "runtime": str, "arm": str, "b": str, "workloads": str, "scenario": str,
     "store_state": str, "shaped_mbps": "num?", "gap_s": "num?", "replicas": "int?", "repetition": int, "seed": int,
     "commit": str,
@@ -156,6 +157,9 @@ def validate(doc):
         raise Invalid("run: gap_s is set only for a trace of several pods and replicas only for burst")
     if any(v is not None and v <= 0 for v in (run["gap_s"], run["replicas"])):
         raise Invalid("run: gap_s and replicas must be positive, as hack/trace.py requires")
+    # spec.md 6.5: measured on every real cluster; the VM test has none.
+    if run["cluster"] != LOCAL and (run["rtt_ms"] is None or run["bandwidth_mbps"] is None):
+        raise Invalid("run: rtt_ms and bandwidth_mbps are measured on every cluster but the local test one")
     if run["shaped_mbps"] is not None and run["shaped_mbps"] < 0:
         raise Invalid(f"run.shaped_mbps: {run['shaped_mbps']!r}; use null for an unshaped link")
     if arm in CONTAINERD_ONLY and run["runtime"] != "containerd":

@@ -95,8 +95,8 @@ func (in Inputs) units(d, label string, gzipped, whole bool) (closure.Closure, e
 	if whole {
 		return c, nil
 	}
-	// Drop the path-less layer (buildLayeredImage's customisation layer, an
-	// empty directory here). Check proves it is the same in every image, so
+	// Drop the path-less layer (buildLayeredImage's customisation layer,
+	// holding only the /k3snix-sleep runner here). Check proves it is the same in every image, so
 	// it carries no workload content and would only make unrelated images
 	// look shared; Run reports it separately as per-image overhead, and
 	// placement uses WholeImage, since schedulers and runtimes see it.

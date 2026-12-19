@@ -72,6 +72,13 @@ class Validate(unittest.TestCase):
         self.bad(result("k3snix", "B5", "fine"), "not valid for k3snix")
         self.bad(result("lrscheduler", "B2", None), "not valid for lrscheduler")
 
+    def test_rtt_and_bandwidth_are_measured_off_the_local_cluster(self):
+        d = result("k3snix", "B5", None)
+        d["run"]["rtt_ms"] = None
+        res.validate(d)  # the VM test cluster
+        d["run"]["cluster"] = "lab"
+        self.bad(d, "rtt_ms and bandwidth_mbps are measured")
+
     def test_containerd_only_arms(self):
         self.bad(result("lrscheduler-p2p", "B3", "fine", "docker"), "containerd only")
         self.bad(result("k3snix-snapshotter", "B5s", None, "docker"), "containerd only")

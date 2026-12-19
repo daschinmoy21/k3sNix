@@ -10,22 +10,26 @@
 let
   lib = nixpkgs.lib;
 
-  variants = lib.cartesianProduct {
-    arm = [
-      "vanilla"
-      "lrscheduler"
-      "default-hoststore"
-      "k3snix"
-    ];
-    runtime = [
-      "containerd"
-      "docker"
-    ];
-    role = [
-      "server"
-      "agent"
-    ];
-  };
+  # lrscheduler-p2p is containerd only; the module rejects it on docker.
+  variants = lib.filter (v: !(v.arm == "lrscheduler-p2p" && v.runtime == "docker")) (
+    lib.cartesianProduct {
+      arm = [
+        "vanilla"
+        "lrscheduler"
+        "lrscheduler-p2p"
+        "default-hoststore"
+        "k3snix"
+      ];
+      runtime = [
+        "containerd"
+        "docker"
+      ];
+      role = [
+        "server"
+        "agent"
+      ];
+    }
+  );
 
   # What a cluster's own module supplies: disks, boot loader, network.
   standInHardware = {
@@ -97,7 +101,15 @@ let
         (expect (
           lib.any (r: lib.hasInfix "gcroots/k3snix" r) c.systemd.tmpfiles.rules == hostStore
         ) "GC root directory does not match the arm")
-        (expect (lib.elem 6443 private == (v.role == "server")) "API port on the wrong role")
+        (expect (
+          lib.elem 6443 private == (v.role == "server" || v.arm == "lrscheduler-p2p")
+        ) "API port on the wrong role")
+        (expect (
+          lib.hasInfix "--embedded-registry" exec == (v.arm == "lrscheduler-p2p" && v.role == "server")
+        ) "embedded registry not on the P2P arm's server alone")
+        (expect (
+          lib.elem 5001 private == (v.arm == "lrscheduler-p2p")
+        ) "Spegel port does not match the arm")
         (expect (lib.all (p: lib.elem p private) [
           9860
           10250
@@ -109,6 +121,7 @@ let
             6443
             10250
             5000
+            5001
           ]
         ) "a cluster port is open publicly")
       ];
