@@ -228,6 +228,12 @@ in
       port = registryPort;
       enableDelete = true;
     };
+    # It can start before nodeIP is on the interface (scripted networking,
+    # DHCP, WireGuard) and then fails to listen; try again.
+    systemd.services.docker-registry.serviceConfig = lib.mkIf cfg.serveRegistry {
+      Restart = "on-failure";
+      RestartSec = 2;
+    };
 
     # Pushes the images from their Nix-built archives on every boot; skopeo
     # skips blobs the registry already has.
@@ -242,7 +248,9 @@ in
         pkgs.curl
       ];
       script = ''
-        curl -sf --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null http://${cfg.registry}/v2/
+        # --retry-all-errors: also while nodeIP is not on the interface yet,
+        # which curl fails without retrying otherwise (exit 7).
+        curl -sf --retry 30 --retry-all-errors --retry-delay 1 -o /dev/null http://${cfg.registry}/v2/
         ${lib.concatMapStrings (i: ''
           skopeo --insecure-policy copy -q --dest-tls-verify=false \
             docker-archive:${i.archive} docker://${cfg.registry}/${i.ref}
