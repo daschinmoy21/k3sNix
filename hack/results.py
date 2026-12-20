@@ -74,8 +74,8 @@ OCI_ARMS = {a for a, g in ARMS.items() if None not in g}
 # warm is one node holding the closure being scheduled, so only for burst.
 STATES = {"churn": {"skew"}, "dense": {"skew"}, "sharing": {"sharing"},
           "unrelated": {"unrelated"}, "burst": {"cold", "warm"}}
-MIN_RUNS = 5
-LOCAL = "local"  # the VM test cluster: no measured RTT or bandwidth  # repetitions per cell, spec.md section 6.4
+MIN_RUNS = 5  # repetitions per cell, spec.md section 6.4
+LOCAL = "local"  # the VM test cluster: no measured RTT or bandwidth
 B_ORDER = ["B0", "B1", "B2", "B3", "B4", "B5", "B5s"]
 RUN_KEYS = {
     "cluster": str, "nodes": list, "rtt_ms": "num?", "bandwidth_mbps": "num?",

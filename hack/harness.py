@@ -14,7 +14,10 @@ One run is one arm (and granularity) on one scenario (spec.md 6.4):
   2. set up the store state: skew deploys the seed label as a real pod
      through the arm and deletes it; sharing, unrelated and a warm burst
      seed it on one worker, chosen by the seed so every arm gets the same;
-  3. snapshot every node's store into DIR/snapshots/RUN/;
+  3. snapshot every node's store into DIR/snapshots/RUN/; for the OCI arms,
+     wait until every node's status.images lists exactly the images its
+     snapshot holds, since ImageLocality and LRScheduler read them there and
+     the kubelet refreshes them only every ~30 s;
   4. replay hack/trace.py's trace and wait until every pod is Ready: pods
      due together (a burst) go in one request, each is timed from just
      before it, and changes are stamped as a `kubectl get -w` stream
@@ -38,7 +41,7 @@ LRScheduler (deploy/):
    "registry" (host:port), "catalog" (directory of <label>.json manifests),
    "rtt_ms", "bandwidth_mbps" (measured; null only for the "local" test
    cluster), "shaped_mbps" (null: unshaped),
-   "nodes": [{"name", "ssh" (user@host), "cpus", "memory_mib",
+   "nodes": [{"name" (the Kubernetes node name), "ssh" (user@host), "cpus", "memory_mib",
               "worker" (true: runs workload pods)}]}
 kubectl uses the usual KUBECONFIG. Byte counts come from each host-store
 pod's fetch reply; the OCI arms' bytes and the cluster metrics are null
@@ -71,6 +74,7 @@ SCHEDULER = {"k3snix": "k3snix", "default-hoststore": "default-scheduler",
 ARMS_ON = {"hoststore": set(SCHEDULER) - {P2P}, "oci": {"vanilla", "lrscheduler"}, "p2p": {P2P}}
 LABEL = "k3snix.io/bench"
 POLL_S = 0.25
+IMAGE_SYNC_S = 120  # the kubelet lists images every ~30 s and writes them within ~10 s
 
 
 class Cluster:
@@ -108,14 +112,19 @@ class Cluster:
         return self.node_exec(node, shlex.join(["k3snix-store-state", *args]))
 
     def kind(self):
-        """hoststore, oci or p2p, from every node's k3snix.io/arm label."""
-        arms = self.kubectl(["get", "nodes", "-o",
-                             r"jsonpath={.items[*].metadata.labels.k3snix\.io/arm}"]).split()
-        kinds = {"p2p" if a == P2P else "hoststore" if a in HOST_STORE else "oci" for a in arms}
-        # An unlabelled node prints nothing, so count them too.
-        if len(arms) != len(self.spec["nodes"]) or len(kinds) != 1:
-            raise ValueError(f"every node needs a k3snix.io/arm label of one kind; "
-                             f"{len(self.spec['nodes'])} nodes have {sorted(arms)}")
+        """hoststore, oci or p2p, from every node's k3snix.io/arm label.
+        Also checks that the cluster file names exactly the Kubernetes
+        nodes, which seeding and the image-status wait rely on."""
+        nodes = json.loads(self.kubectl(["get", "nodes", "-o", "json"]))["items"]
+        names = sorted(n["metadata"]["name"] for n in nodes)
+        if names != sorted(n["name"] for n in self.spec["nodes"]):
+            raise ValueError(f"cluster file nodes {sorted(n['name'] for n in self.spec['nodes'])} "
+                             f"are not the Kubernetes nodes {names}")
+        arms = {n["metadata"]["name"]: n["metadata"].get("labels", {}).get("k3snix.io/arm") for n in nodes}
+        kinds = {None if a is None else "p2p" if a == P2P else "hoststore" if a in HOST_STORE else "oci"
+                 for a in arms.values()}
+        if len(kinds) != 1 or None in kinds:
+            raise ValueError(f"every node needs a k3snix.io/arm label of one kind; got {arms}")
         return kinds.pop()
 
 
@@ -272,6 +281,25 @@ def run_pods(cluster, arm, granularity, steps, run_id, timeout, watch=None, cloc
     return {k: tuple(v) for k, v in seen.items()}
 
 
+def wait_image_status(cluster, want, timeout=IMAGE_SYNC_S, clock=time.monotonic, sleep=time.sleep):
+    """Wait until each node's status.images lists exactly the benchmark
+    images in want ({node: sorted tags}), so an OCI scheduler sees this run's
+    stores rather than the last run's."""
+    prefix = f"{cluster.spec['registry']}/k3snix-oci/"
+    end = clock() + timeout
+    while True:
+        nodes = json.loads(cluster.kubectl(["get", "nodes", "-o", "json"]))["items"]
+        got = {n["metadata"]["name"]: sorted({r for i in n["status"].get("images", []) for r in i["names"]
+                                              if r.startswith(prefix) and "@" not in r})
+               for n in nodes}
+        stale = {k: {"status": got.get(k), "store": v} for k, v in want.items() if got.get(k) != v}
+        if not stale:
+            return
+        if clock() > end:
+            raise RuntimeError(f"node image status still differs from the stores after {timeout} s: {stale}")
+        sleep(2)
+
+
 def wait_ready(cluster, name, timeout=600):
     cluster.kubectl(["wait", "--for=condition=Ready", f"pod/{name}", f"--timeout={timeout}s"])
 
@@ -345,9 +373,14 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
         seed_state(cluster, arm, granularity, scenario, state, seed, run_id)
         snaps = os.path.join(out, "snapshots", run_id)
         os.makedirs(snaps, exist_ok=True)
+        want = {}
         for n in cluster.spec["nodes"]:
+            snap = cluster.store_state(n, "snapshot")
             with open(os.path.join(snaps, f"{n['name']}.json"), "w") as fh:
-                fh.write(cluster.store_state(n, "snapshot"))
+                fh.write(snap)
+            want[n["name"]] = sorted(json.loads(snap)["images"])
+        if arm not in HOST_STORE:
+            wait_image_status(cluster, want)
         measured = run_pods(cluster, arm, granularity, steps, run_id, timeout, watch)
     finally:
         if watch:

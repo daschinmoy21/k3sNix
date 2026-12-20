@@ -321,7 +321,11 @@ labels in the same order.
 one scenario. It resets every node (`k3snix-store-state reset`, then an agent
 restart on host-store nodes), sets up the store state (skew by deploying the seed label through
 the arm under test, the others by seeding one worker the seed picks, the same
-for every arm), saves a snapshot of every node, replays the trace, and writes
+for every arm), saves a snapshot of every node, and, for the OCI arms, waits
+until every node's `status.images` lists exactly the images its snapshot holds
+(the kubelet refreshes that list only every ~30 s, and ImageLocality and
+LRScheduler read nothing else; the run fails if it has not caught up in
+120 s). Then it replays the trace and writes
 the result file once every pod is Ready or the timeout passes. `campaign`
 runs every arm the cluster supports (or the `--arm` ones) for each scenario
 and repetition, with the arm order shuffled per repetition. Repetition R uses
