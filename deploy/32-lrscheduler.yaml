@@ -1,0 +1,85 @@
+# The LRScheduler baseline (B2, #56) as a second kube-scheduler: the
+# upstream scheduler with the LRScheduler Score plugin, profile
+# `lrscheduler` (baselines/lrscheduler/config.yaml, baked into the image).
+# Pods opt in with `schedulerName: lrscheduler`. The plugin reads layer
+# sizes from the in-cluster registry: replace REGISTRY with its host:port.
+# The image is lrscheduler:nix (`nix build .#imageLrscheduler`), loaded on
+# the nodes like k3snix:nix.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lrscheduler
+  namespace: k3snix
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lrscheduler-as-kube-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: lrscheduler
+    namespace: k3snix
+roleRef:
+  kind: ClusterRole
+  name: system:kube-scheduler
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lrscheduler-as-volume-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: lrscheduler
+    namespace: k3snix
+roleRef:
+  kind: ClusterRole
+  name: system:volume-scheduler
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lrscheduler-extension-apiserver-authentication-reader
+  namespace: kube-system
+subjects:
+  - kind: ServiceAccount
+    name: lrscheduler
+    namespace: k3snix
+roleRef:
+  kind: Role
+  name: extension-apiserver-authentication-reader
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lrscheduler
+  namespace: k3snix
+  labels:
+    app: lrscheduler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lrscheduler
+  template:
+    metadata:
+      labels:
+        app: lrscheduler
+    spec:
+      serviceAccountName: lrscheduler
+      containers:
+        - name: kube-scheduler
+          image: lrscheduler:nix
+          imagePullPolicy: Never
+          args:
+            - --v=2
+          env:
+            - name: LRSCHEDULER_REGISTRY
+              value: REGISTRY
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 10259
+              scheme: HTTPS

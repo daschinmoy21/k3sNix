@@ -78,6 +78,17 @@
         };
       };
 
+      # The LRScheduler baseline as a scheduler image (deploy/32-lrscheduler.yaml).
+      imageLrscheduler = pkgs.dockerTools.buildLayeredImage {
+        name = "lrscheduler";
+        tag = "nix";
+        contents = [ lrscheduler ];
+        config.Entrypoint = [
+          "/bin/lrscheduler"
+          "--config=/share/lrscheduler/config.yaml"
+        ];
+      };
+
       # The agent for Nix nodes (-materialize=nix): it ships nix, which
       # imports fetched paths through the host's nix-daemon socket. The host
       # store is mounted elsewhere (-store=/host/nix/store), so this image's
@@ -179,6 +190,7 @@
           k3snixWrapped
           image
           imageNix
+          imageLrscheduler
           closures
           comparison
           lrscheduler
@@ -225,10 +237,17 @@
         // pkgs.lib.genAttrs' [ "containerd" "docker" ] (runtime: {
           name = "cluster-${runtime}";
           value = import ./nix/tests/cluster.nix {
-            inherit pkgs k3snix imageNix closures runtime;
+            inherit pkgs k3snix imageNix imageLrscheduler closures runtime;
             nodeModule = self.nixosModules.node;
           };
-        });
+        })
+        # B3, layers shared through K3s's embedded registry mirror (#88): nix build .#tests.p2p -L
+        // {
+          p2p = import ./nix/tests/p2p.nix {
+            inherit pkgs k3snix imageLrscheduler closures;
+            nodeModule = self.nixosModules.node;
+          };
+        };
       };
 
       apps.${system} = {

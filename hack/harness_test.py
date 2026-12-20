@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Tests for hack/harness.py that need no cluster.
+
+    python3 -I hack/harness_test.py
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import harness  # noqa: E402
+
+SPEC = {"name": "t", "runtime": "containerd", "workloads": "ci", "registry": "10.0.0.1:5000",
+        "catalog": "/nonexistent", "rtt_ms": 1, "bandwidth_mbps": 1000, "shaped_mbps": None,
+        "nodes": [{"name": "w1", "ssh": "x", "cpus": 2, "memory_mib": 1, "worker": True}]}
+
+
+class Plan(unittest.TestCase):
+    def test_every_variant_once_per_repetition_in_seeded_order(self):
+        runs = harness.plan(["churn"], 3, seed=7, runtime="containerd")
+        want = sorted(harness.variants("containerd"))
+        self.assertEqual(len(want), 6)  # B0, B1, B2 coarse and fine, B4, B5
+        for rep in (1, 2, 3):
+            got = [(a, g) for a, g, _, r in runs if r == rep]
+            self.assertEqual(sorted(got), want)
+        orders = {tuple((a, g) for a, g, _, r in runs if r == rep) for rep in (1, 2, 3)}
+        self.assertGreater(len(orders), 1, "arm order should change between repetitions")
+        self.assertEqual(runs, harness.plan(["churn"], 3, seed=7, runtime="containerd"))
+
+    def test_unbuilt_and_containerd_only_arms_are_left_out(self):
+        arms = {a for a, _ in harness.variants("docker")}
+        self.assertEqual(arms, {"vanilla", "lrscheduler", "default-hoststore", "k3snix"})
+        self.assertEqual(harness.variants("docker", ["k3snix"]), [("k3snix", None)])
+
+    def test_the_cluster_kind_decides_the_arms(self):
+        self.assertEqual(harness.variants("containerd", kind="p2p"),
+                         [("lrscheduler-p2p", "coarse"), ("lrscheduler-p2p", "fine")])
+        self.assertEqual(harness.variants("docker", kind="p2p"), [])
+        self.assertNotIn("lrscheduler-p2p", {a for a, _ in harness.variants("containerd")})
+        self.assertEqual({a for a, _ in harness.variants("containerd", kind="oci")}, {"vanilla", "lrscheduler"})
+
+
+class Pods(unittest.TestCase):
+    def cluster(self):
+        c = harness.Cluster(SPEC)
+        c._manifests["share-a"] = {"root": "/nix/store/" + "a" * 32 + "-hello"}
+        return c
+
+    def test_host_store_pod_fetches_then_runs_from_the_store(self):
+        p = json.loads(harness.pod_manifest(self.cluster(), "p", "k3snix", None, "share-a", "r"))
+        self.assertEqual(p["spec"]["schedulerName"], "k3snix")
+        body = p["spec"]["initContainers"][0]["command"][2]
+        self.assertIn('"root": "/nix/store/' + "a" * 32 + '-hello"', body)
+        self.assertEqual(p["spec"]["volumes"][0]["hostPath"]["path"], "/nix/store")
+        self.assertEqual(p["metadata"]["labels"], {harness.LABEL: "1", f"{harness.LABEL}-run": "r"})
+
+    def test_oci_pod_runs_the_image_from_the_registry(self):
+        p = json.loads(harness.pod_manifest(self.cluster(), "p", "lrscheduler", "fine", "share-a", "r"))
+        c = p["spec"]["containers"][0]
+        self.assertEqual(c["image"], "10.0.0.1:5000/k3snix-oci/share-a:fine")
+        self.assertEqual(c["command"], ["/k3snix-sleep"])
+        self.assertEqual(p["spec"]["schedulerName"], "lrscheduler")
+        self.assertNotIn("initContainers", p["spec"])
+
+
+def boom(*a, **k):
+    raise AssertionError("the cluster was touched")
+
+
+def labelled(arms, names=None):
+    """A kubectl that answers only the node query: nodes w1, w2, ... with
+    these k3snix.io/arm labels ("-" for none)."""
+    arms = arms.split()
+    names = names or [f"w{i + 1}" for i in range(len(arms))]
+
+    def kubectl(args, stdin=None):
+        if args[:2] == ["get", "nodes"]:
+            return json.dumps({"items": [
+                {"metadata": {"name": n, "labels": {} if a == "-" else {"k3snix.io/arm": a}}}
+                for n, a in zip(names, arms)]})
+        boom()
+    return kubectl
+
+
+TWO = dict(SPEC, nodes=[dict(SPEC["nodes"][0], name="w1"), dict(SPEC["nodes"][0], name="w2")])
+
+
+class Run(unittest.TestCase):
+    def cluster_file(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "cluster.json")
+        with open(path, "w") as fh:
+            json.dump(SPEC, fh)
+        return path, tmp
+
+    def campaign(self, *args):
+        """main(campaign ...) on a host-store cluster, recording run's arguments."""
+        path, tmp = self.cluster_file()
+        calls, real_run, real_kind = [], harness.run, harness.Cluster.kind
+        harness.run = lambda *a, **k: calls.append(a) or "ok"
+        harness.Cluster.kind = lambda self: "hoststore"
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = harness.main(["campaign", path, "--seed", "1", "--out", tmp, *args])
+        finally:
+            harness.run, harness.Cluster.kind = real_run, real_kind
+        return rc, calls
+
+    def test_campaign_gives_the_store_state_to_burst_only(self):
+        rc, calls = self.campaign("--scenario", "churn", "--scenario", "burst", "--repetitions", "1",
+                                  "--store-state", "warm")
+        self.assertEqual(rc, 0)
+        self.assertEqual({(c[3], c[6]) for c in calls}, {("churn", None), ("burst", "warm")})
+
+    def test_each_repetition_has_its_own_seed_shared_by_its_arms(self):
+        rc, calls = self.campaign("--scenario", "churn", "--repetitions", "2")
+        self.assertEqual({(c[5], c[4]) for c in calls}, {(1, 1001), (2, 1002)})
+
+    def test_campaign_with_no_runnable_arm_fails(self):
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+            self.campaign("--scenario", "churn", "--arm", "lrscheduler-p2p")
+        self.assertEqual(e.exception.code, 2)
+
+    def test_cluster_file_is_checked_up_front(self):
+        spec = {k: v for k, v in SPEC.items() if k != "rtt_ms"}
+        spec["nodes"] = [{k: v for k, v in SPEC["nodes"][0].items() if k != "cpus"}]
+        with self.assertRaisesRegex(ValueError, r"missing rtt_ms, nodes\[0\]\.cpus"):
+            harness.Cluster(spec)
+        with self.assertRaisesRegex(ValueError, "must be measured"):
+            harness.Cluster(dict(SPEC, rtt_ms=None))
+        harness.Cluster(dict(SPEC, name="local", rtt_ms=None, bandwidth_mbps=None))
+
+    def test_bad_store_state_fails_before_touching_the_cluster(self):
+        c = harness.Cluster(SPEC, kubectl=boom, node_exec=boom)
+        with self.assertRaisesRegex(ValueError, "churn runs from"):
+            harness.run(c, "k3snix", None, "churn", 1, store_state="warm")
+
+    def test_the_kind_comes_from_every_node_label(self):
+        self.assertEqual(harness.Cluster(TWO, kubectl=labelled("k3snix default-hoststore")).kind(), "hoststore")
+        self.assertEqual(harness.Cluster(TWO, kubectl=labelled("vanilla lrscheduler")).kind(), "oci")
+        # P2P agents with a plain server: the mirror is off.
+        with self.assertRaisesRegex(ValueError, "of one kind"):
+            harness.Cluster(TWO, kubectl=labelled("lrscheduler lrscheduler-p2p")).kind()
+        # One node unlabelled.
+        with self.assertRaisesRegex(ValueError, "of one kind"):
+            harness.Cluster(TWO, kubectl=labelled("lrscheduler-p2p -")).kind()
+
+    def test_the_cluster_file_must_name_the_kubernetes_nodes(self):
+        # An SSH alias as the name: seeding and the image wait would miss it.
+        with self.assertRaisesRegex(ValueError, r"\['w1', 'w2'\] are not the Kubernetes nodes \['lab-w1', 'w2'\]"):
+            harness.Cluster(TWO, kubectl=labelled("k3snix k3snix", ["lab-w1", "w2"])).kind()
+        with self.assertRaisesRegex(ValueError, "are not the Kubernetes nodes"):
+            harness.Cluster(TWO, kubectl=labelled("k3snix")).kind()
+
+    def test_the_watch_is_live_before_reset_and_closed_on_failure(self):
+        log = []
+
+        class W:
+            def __init__(self, selector):
+                log.append("watch")
+
+            def close(self):
+                log.append("close")
+
+        def kubectl(args, stdin=None):
+            if args[:2] == ["get", "nodes"]:
+                return labelled("k3snix")(args)
+            log.append(args[0])
+            raise RuntimeError("stop")
+        c = harness.Cluster(SPEC, kubectl=kubectl, node_exec=boom)
+        c.watch = W
+        with self.assertRaisesRegex(RuntimeError, "stop"):
+            harness.run(c, "k3snix", None, "churn", 1)
+        self.assertEqual(log, ["watch", "delete", "close"])  # delete is reset's first step
+
+    def test_an_arm_the_nodes_cannot_run_is_refused_before_reset(self):
+        c = harness.Cluster(SPEC, kubectl=labelled("vanilla"), node_exec=boom)
+        with self.assertRaisesRegex(ValueError, "k3snix does not run on a oci cluster"):
+            harness.run(c, "k3snix", None, "churn", 1)
+        c = harness.Cluster(SPEC, kubectl=labelled("k3snix"), node_exec=boom)
+        with self.assertRaisesRegex(ValueError, "does not run on a hoststore"):
+            harness.run(c, "lrscheduler-p2p", "fine", "churn", 1)
+
+
+class FakeCluster:
+    """Pods are scheduled on the first poll after submission and Ready on
+    the second; the clock moves 1 s per poll."""
+
+    watch = None
+
+    def __init__(self, never_ready=()):
+        self.now, self.pods, self.never_ready = 0.0, {}, set(never_ready)
+        self.applies = []
+        self.spec = SPEC
+        self._manifests = {"share-a": {"root": "/r"}, "share-b": {"root": "/r"}}
+
+    def root(self, label):
+        return self._manifests[label]["root"]
+
+    def kubectl(self, args, stdin=None):
+        if args[0] == "apply":
+            names = [p["metadata"]["name"] for p in json.loads(stdin)["items"]]
+            self.applies.append(names)
+            self.pods.update(dict.fromkeys(names, 0))
+            return ""
+        items = []
+        for name, polls in self.pods.items():
+            self.pods[name] = polls + 1
+            ready = polls >= 1 and name not in self.never_ready
+            items.append({"metadata": {"name": name}, "spec": {"nodeName": "w1" if polls >= 0 else None},
+                          "status": {"conditions": [{"type": "Ready", "status": str(ready)}]}})
+        return json.dumps({"items": items})
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += 1
+
+
+class RunPods(unittest.TestCase):
+    def test_submits_on_time_and_times_from_submission(self):
+        f = FakeCluster()
+        steps = [{"at": 0.0, "pod": "a", "label": "share-a"}, {"at": 3.0, "pod": "b", "label": "share-b"}]
+        got = harness.run_pods(f, "vanilla", "fine", steps, "r", timeout=10, clock=f.clock, sleep=f.sleep)
+        self.assertEqual(got, {"a": ("w1", 0.0, 1.0), "b": ("w1", 0.0, 1.0)})
+        self.assertEqual(f.now, 4.0)  # b went in at 3 s and was Ready a poll later
+
+    def test_a_pod_never_ready_times_out_as_null(self):
+        f = FakeCluster(never_ready={"b"})
+        steps = [{"at": 0.0, "pod": "a", "label": "share-a"}, {"at": 0.0, "pod": "b", "label": "share-a"}]
+        got = harness.run_pods(f, "vanilla", "fine", steps, "r", timeout=5, clock=f.clock, sleep=f.sleep)
+        self.assertEqual(got["a"][2], 1.0)
+        self.assertIsNone(got["b"][2])
+        self.assertLessEqual(f.now, 7)
+
+    def test_pods_due_together_go_in_one_request(self):
+        f = FakeCluster()
+        steps = [{"at": 0.0, "pod": f"r{i}", "label": "share-a"} for i in range(6)]
+        harness.run_pods(f, "vanilla", "fine", steps, "r", timeout=5, clock=f.clock, sleep=f.sleep)
+        self.assertEqual(f.applies, [[f"r{i}" for i in range(6)]])
+
+
+class ImageStatus(unittest.TestCase):
+    """status.images as the kubelet reports it: last run's image until the
+    sync, then the seeded one, with digests and unrelated images around."""
+
+    def cluster(self, syncs_after):
+        reg = SPEC["registry"]
+        old = {"names": [f"{reg}/k3snix-oci/churn-v1:fine", f"{reg}/k3snix-oci/churn-v1@sha256:aa"]}
+        new = {"names": [f"{reg}/k3snix-oci/share-a:fine", f"{reg}/k3snix-oci/share-a@sha256:bb"]}
+        other = {"names": ["docker.io/rancher/mirrored-pause:3.10"]}
+        calls = []
+
+        def kubectl(args, stdin=None):
+            calls.append(args)
+            imgs = [other, new if len(calls) > syncs_after else old]
+            return json.dumps({"items": [{"metadata": {"name": "w1"}, "status": {"images": imgs}},
+                                         {"metadata": {"name": "w2"}, "status": {"images": [other]}}]})
+        return harness.Cluster(SPEC, kubectl=kubectl), calls
+
+    def want(self):
+        return {"w1": [f"{SPEC['registry']}/k3snix-oci/share-a:fine"], "w2": []}
+
+    def test_waits_until_every_node_reports_its_store(self):
+        c, calls = self.cluster(syncs_after=3)
+        now = [0.0]
+        harness.wait_image_status(c, self.want(), timeout=60, clock=lambda: now[0],
+                                  sleep=lambda s: now.__setitem__(0, now[0] + s))
+        self.assertEqual(len(calls), 4)
+
+    def test_a_status_that_never_catches_up_fails_the_run(self):
+        c, _ = self.cluster(syncs_after=1000)
+        now = [0.0]
+        with self.assertRaisesRegex(RuntimeError, "still differs from the stores after 10 s"):
+            harness.wait_image_status(c, self.want(), timeout=10, clock=lambda: now[0],
+                                      sleep=lambda s: now.__setitem__(0, now[0] + s))
+
+
+class Watch(unittest.TestCase):
+    def test_each_object_is_stamped_when_its_last_line_arrives(self):
+        w = harness._Watch.__new__(harness._Watch)
+        pod = json.dumps({"metadata": {"name": "a"}}, indent=4).splitlines(keepends=True)
+        w.proc = type("P", (), {"stdout": iter(pod + pod)})()
+        w.events = harness.queue.Queue()
+        w._read()
+        got = w()
+        self.assertEqual([p["metadata"]["name"] for _, p in got], ["a", "a"])
+        self.assertLessEqual(got[0][0], got[1][0])
+
+    def test_a_watch_that_ended_is_an_error_not_a_slow_pod(self):
+        w = harness._Watch.__new__(harness._Watch)
+        w.events = harness.queue.Queue()
+        w.proc = type("P", (), {"poll": lambda self: 1, "returncode": 1})()
+        with self.assertRaisesRegex(RuntimeError, "watch ended with status 1"):
+            w()
+
+
+if __name__ == "__main__":
+    unittest.main()
