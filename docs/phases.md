@@ -170,7 +170,10 @@ Box 6, benchmark. Build items:
       closures, and a pod burst (`hack/trace.py`)
 - [x] Result schema and table generator with dispersion across repeats
       (`hack/results.py`)
-- [ ] Randomized backend order and repeated runs (#59)
+- [x] Randomized backend order and repeated runs (#59)
+- [ ] netcup and gcp clusters provisioned by script, with RTT and bandwidth
+      measured (`hack/provision.py`, #62; written and checked locally, not
+      yet run on real machines)
 - [ ] Crossover sweeps against B2 and B4 that name the region where store-path
       scoring wins and the region where it does not
 

@@ -3,3 +3,4 @@
 /.direnv
 __pycache__/
 /e2e-out
+/clusters
