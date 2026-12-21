@@ -181,7 +181,8 @@ Exit criteria for boxes 5 and 6, which close Phase 2:
 
 - [ ] Every backend produces a results-table row from one command on a pinned
       cluster
-- [ ] All correctness gates of spec.md section 7 pass
+- [x] All correctness gates of spec.md section 7 pass (record in
+      [evaluation.md](./evaluation.md#correctness-gates), #63)
 - [ ] The report contains crossover charts explained from byte counters rather
       than a single speedup percentage
 

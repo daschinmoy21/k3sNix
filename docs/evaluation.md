@@ -384,6 +384,11 @@ runs, not a data point.
 
 | Date | Commit | Test | Result |
 |---|---|---|---|
+| 2026-12-21 | 55deecd | `goTests`, `comparison` | pass |
+| 2026-12-21 | 55deecd | `cluster-containerd` (B0, B1, B2, B4, B5) | pass; burst: warm node damped after the first replica, 3 of 6 on it by default tie-breaks |
+| 2026-12-21 | 55deecd | `p2p` (B3) | pass |
+| 2026-12-21 | 55deecd | `hoststore-containerd`, `hoststore-docker`, `agent-nix` | pass |
+| 2026-12-21 | 55deecd, burst check counting pods instead of reading traces | `cluster-docker` (B0, B1, B2, B4, B5) | pass; burst: 2 of 6 on the warm node |
 
 ## Run plan
 
