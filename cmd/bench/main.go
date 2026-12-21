@@ -5,6 +5,7 @@
 //	k3snix-bench nar-gzip -manifests DIR > nar-gzip.json
 //	k3snix-bench compare -manifests DIR -images DIR -nar-gzip FILE \
 //	    [-summary summary.json] [-json result.json] > tables.md
+//	k3snix-bench compare -check-only -manifests DIR -images DIR -nar-gzip FILE
 package main
 
 import (
@@ -109,6 +110,7 @@ func runCompare(args []string) error {
 	localityNodes := fs.Int("image-locality-nodes", 0, "total cluster nodes including filtered nodes (default: model workers)")
 	summary := fs.String("summary", "", "summary.json of the closures build, to cross-check the nix ladder")
 	jsonOut := fs.String("json", "", "write the full result as JSON here")
+	checkOnly := fs.Bool("check-only", false, "only check that every image holds exactly its closure (spec.md gate 10); the tables need the CI fixtures' labels")
 	_ = fs.Parse(args)
 
 	in := compare.Inputs{Images: map[string]map[string]oci.Image{}}
@@ -137,6 +139,9 @@ func runCompare(args []string) error {
 			}
 			in.Images[g][label] = img
 		}
+	}
+	if *checkOnly {
+		return in.Check()
 	}
 	res, err := in.Run()
 	if err != nil {

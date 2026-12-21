@@ -11,8 +11,9 @@ let
   lib = nixpkgs.lib;
 
   # lrscheduler-p2p is containerd only; the module rejects it on docker.
+  # One more server serves the bench workloads' images (#64).
   variants = lib.filter (v: !(v.arm == "lrscheduler-p2p" && v.runtime == "docker")) (
-    lib.cartesianProduct {
+    map (v: v // { workloads = "ci"; }) (lib.cartesianProduct {
       arm = [
         "vanilla"
         "lrscheduler"
@@ -28,8 +29,16 @@ let
         "server"
         "agent"
       ];
+    })
+  )
+  ++ [
+    {
+      arm = "vanilla";
+      runtime = "containerd";
+      role = "server";
+      workloads = "bench";
     }
-  );
+  ];
 
   # What a cluster's own module supplies: disks, boot loader, network.
   standInHardware = {
@@ -54,7 +63,7 @@ let
           networking.hostName = "node";
           k3snix.node = {
             enable = true;
-            inherit (v) arm runtime role;
+            inherit (v) arm runtime role workloads;
             privateInterface = "eth1";
             nodeIP = ip v;
             tokenFile = "/run/keys/k3s-token";
@@ -71,7 +80,8 @@ let
     v:
     let
       c = evalNode v;
-      name = "${v.arm}/${v.runtime}/${v.role}";
+      name = "${v.arm}/${v.runtime}/${v.role}/${v.workloads}";
+      push = c.systemd.services.k3snix-registry-push.script or "";
       exec = toString c.systemd.services.k3s.serviceConfig.ExecStart;
       fw = c.networking.firewall;
       private = fw.interfaces.eth1.allowedTCPPorts;
@@ -92,6 +102,13 @@ let
           c.services.dockerRegistry.enable == (v.role == "server")
           && (v.role != "server" || c.services.dockerRegistry.listenAddress == ip v)
         ) "registry not served by the server alone, on its private address")
+        (expect (
+          v.role != "server"
+          || (
+            lib.hasInfix "/k3snix-oci/share-a:fine" push == (v.workloads == "ci")
+            && lib.hasInfix "/k3snix-oci/nginx-next:coarse" push == (v.workloads == "bench")
+          )
+        ) "the registry does not push the ${v.workloads} images")
         (expect (
           c.virtualisation.docker.enable == (v.runtime == "docker")
         ) "docker enabled on the wrong runtime")
