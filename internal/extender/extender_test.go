@@ -430,12 +430,22 @@ func TestBurstSpreadsOffTheWarmNode(t *testing.T) {
 	now := time.Unix(1000, 0)
 	s.now = func() time.Time { return now }
 	names := []string{warm, cold}
-	pod := Args{Pod: podJSON(map[string]string{RootAnnotation: root}), NodeNames: &names}
+	replica := func(uid string) Args {
+		p := podJSON(map[string]string{RootAnnotation: root})
+		p.Metadata.UID = uid
+		return Args{Pod: p, NodeNames: &names}
+	}
+	pod := replica("uid-1")
 
 	if got := prioritize(t, s, pod); got[warm] != 10 || got[cold] != 0 {
 		t.Fatalf("first pod: scores %v, want the warm node 10", got)
 	}
+	// The same pod retried, say after a failed bind, is not damped by itself.
+	if got := prioritize(t, s, pod); got[warm] != 10 {
+		t.Fatalf("retried pod: scores %v, want the warm node 10", got)
+	}
 	now = now.Add(9 * time.Second)
+	pod = replica("uid-2")
 	if got := prioritize(t, s, pod); got[warm] != 0 || got[cold] != 0 {
 		t.Fatalf("second pod: scores %v, want the warm node scored as cold", got)
 	}

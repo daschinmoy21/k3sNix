@@ -90,10 +90,10 @@ type Server struct {
 
 	Client *http.Client
 	Log    *log.Logger
-	now    func() time.Time // for tests
+	now    func() time.Time // time.Now; replaced in tests
 
 	mu        sync.Mutex
-	recent    map[string]map[string]time.Time // closure → node → when ranked top
+	recent    map[string]map[string]mark // closure → node → when ranked top, and for which pod
 	cycles    int64
 	unknown   int64 // cycles for a pod without a known closure
 	agentErrs int64
@@ -257,7 +257,7 @@ func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if tr.Skipped == "" {
-		tr.CPUSpread = s.scoreAll(r.Context(), c, tr.Closure, nodes, tr.Nodes)
+		tr.CPUSpread = s.scoreAll(r.Context(), c, tr.Closure, meta.UID, nodes, tr.Nodes)
 	}
 
 	out := make([]HostPriority, len(tr.Nodes))
@@ -284,7 +284,7 @@ func (s *Server) handlePrioritize(w http.ResponseWriter, r *http.Request) {
 
 // scoreAll asks every node's agent in parallel, fills in traces, and
 // returns the spread of CPU use across the nodes that reported it.
-func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nodes []candidate, traces []NodeTrace) float64 {
+func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id, pod string, nodes []candidate, traces []NodeTrace) float64 {
 	timeout := s.AgentTimeout
 	if timeout <= 0 {
 		timeout = defaultAgentTimeout
@@ -316,7 +316,7 @@ func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nod
 	}
 	spread := stddev(cpus)
 	size := closureBytes(c)
-	recent := s.takeRecent(id)
+	recent := s.takeRecent(id, pod)
 	for i := range traces {
 		t := &traces[i]
 		factor := 1.0
@@ -338,25 +338,33 @@ func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nod
 		}
 		t.Score = Score(missing, total, s.ScaleBytes, factor)
 	}
-	s.markRecent(id, traces)
+	s.markRecent(id, pod, traces)
 	return spread
 }
 
+// mark is a node ranked top for a closure: when, and for which pod.
+type mark struct {
+	at  time.Time
+	pod string
+}
+
 // takeRecent returns the nodes ranked top for closure id within
-// RecentWindow, dropping older entries.
-func (s *Server) takeRecent(id string) map[string]bool {
+// RecentWindow, dropping older entries. A node marked for this same pod is
+// left out: a pod the scheduler retries, say after a failed bind, keeps
+// the node its first attempt chose.
+func (s *Server) takeRecent(id, pod string) map[string]bool {
 	out := map[string]bool{}
 	if s.RecentWindow <= 0 {
 		return out
 	}
-	now := s.clock()
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for node, at := range s.recent[id] {
-		if now.Sub(at) < s.RecentWindow {
-			out[node] = true
-		} else {
+	for node, m := range s.recent[id] {
+		if now.Sub(m.at) >= s.RecentWindow {
 			delete(s.recent[id], node)
+		} else if pod == "" || m.pod != pod {
+			out[node] = true
 		}
 	}
 	return out
@@ -367,7 +375,7 @@ func (s *Server) takeRecent(id string) map[string]bool {
 // the other scores. Every tied node is recorded: which one wins is unknown.
 // A node already marked keeps its first time, so the window is not
 // extended by the cycles it damps.
-func (s *Server) markRecent(id string, traces []NodeTrace) {
+func (s *Server) markRecent(id, pod string, traces []NodeTrace) {
 	if s.RecentWindow <= 0 {
 		return
 	}
@@ -378,27 +386,20 @@ func (s *Server) markRecent(id string, traces []NodeTrace) {
 	if top == 0 {
 		return
 	}
-	now := s.clock()
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.recent == nil {
-		s.recent = map[string]map[string]time.Time{}
+		s.recent = map[string]map[string]mark{}
 	}
 	if s.recent[id] == nil {
-		s.recent[id] = map[string]time.Time{}
+		s.recent[id] = map[string]mark{}
 	}
 	for _, t := range traces {
 		if _, ok := s.recent[id][t.Node]; t.Score == top && !ok {
-			s.recent[id][t.Node] = now
+			s.recent[id][t.Node] = mark{at: now, pod: pod}
 		}
 	}
-}
-
-func (s *Server) clock() time.Time {
-	if s.now == nil {
-		return time.Now()
-	}
-	return s.now()
 }
 
 // closureBytes is the closure's total NAR size in the catalog.

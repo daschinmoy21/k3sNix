@@ -74,6 +74,7 @@ SCHEDULER = {"k3snix": "k3snix", "default-hoststore": "default-scheduler",
 ARMS_ON = {"hoststore": set(SCHEDULER) - {P2P}, "oci": {"vanilla", "lrscheduler"}, "p2p": {P2P}}
 LABEL = "k3snix.io/bench"
 POLL_S = 0.25
+RECENT_WINDOW_S = 10  # the extender's -recent-window (deploy/30-extender.yaml leaves the default)
 IMAGE_SYNC_S = 120  # the kubelet lists images every ~30 s and writes them within ~10 s
 
 
@@ -313,6 +314,9 @@ def reset(cluster, kind):
     # A restarted agent forgets the paths it held, and its NAR cache.
     cluster.kubectl(["-n", "k3snix", "rollout", "restart", "ds/k3snix-agent"])
     cluster.kubectl(["-n", "k3snix", "rollout", "status", "ds/k3snix-agent", "--timeout=300s"])
+    # The extender scores a node it ranked top for a closure as cold for
+    # -recent-window; outwait it, so no mark from the last run damps this one.
+    time.sleep(RECENT_WINDOW_S)
 
 
 def seed_state(cluster, arm, granularity, scenario, state, seed, run_id):
