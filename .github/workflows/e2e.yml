@@ -323,7 +323,9 @@ jobs:
           echo "status=$?" >>"$GITHUB_OUTPUT"
           cat comment.md >>"$GITHUB_STEP_SUMMARY"
       - name: update PR comment
-        if: steps.compare.outputs.skip != '1'
+        # A pull request from a fork gets a read-only token and cannot
+        # comment; its result is in the job summary instead.
+        if: steps.compare.outputs.skip != '1' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
           marker='<!-- k3snix-metrics -->'
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
@@ -336,5 +338,5 @@ jobs:
       - name: gate
         if: steps.compare.outputs.status != '0'
         run: |
-          echo "::error::metrics regressed against main; see the PR comment. If intended, add the expected-metrics-change label."
+          echo "::error::metrics regressed against main; see the PR comment or this job's summary. If intended, add the expected-metrics-change label."
           exit 1
