@@ -40,7 +40,9 @@ LRScheduler (deploy/):
   {"name", "runtime" (containerd|docker), "workloads" (bench|ci),
    "registry" (host:port), "catalog" (directory of <label>.json manifests),
    "rtt_ms", "bandwidth_mbps" (measured; null only for the "local" test
-   cluster), "shaped_mbps" (null: unshaped),
+   cluster), "shaped_mbps" (the tc limit every node's private interface
+   gets before each run, k3snix-shape; null: unshaped, and any limit left
+   from an earlier run is removed),
    "nodes": [{"name" (the Kubernetes node name), "ssh" (user@host), "cpus", "memory_mib",
               "worker" (true: runs workload pods)}]}
 kubectl uses the usual KUBECONFIG. Byte counts come from each host-store
@@ -315,6 +317,19 @@ def reset(cluster, kind):
     cluster.kubectl(["-n", "k3snix", "rollout", "status", "ds/k3snix-agent", "--timeout=300s"])
 
 
+def shape(cluster):
+    """Set every node's tc limit to the cluster file's shaped_mbps, or clear
+    it, and read it back, so the result records the limit in force."""
+    want = cluster.spec["shaped_mbps"]
+    arg = "off" if want is None else str(want)
+    for n in cluster.spec["nodes"]:
+        cluster.node_exec(n, shlex.join(["k3snix-shape", arg]))
+        got = cluster.node_exec(n, "k3snix-shape show").strip()
+        ok = got == "off" if want is None else got != "off" and abs(float(got) - want) <= 1e-3 * want
+        if not ok:
+            raise RuntimeError(f"{n['name']}: tc limit is {got}, want {arg}")
+
+
 def seed_state(cluster, arm, granularity, scenario, state, seed, run_id):
     """Put the cluster in the scenario's starting state; returns the seeded
     worker, or None."""
@@ -371,6 +386,8 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
     try:
         reset(cluster, kind)
         seed_state(cluster, arm, granularity, scenario, state, seed, run_id)
+        # After seeding, which need not crawl at the sweep's rates.
+        shape(cluster)
         snaps = os.path.join(out, "snapshots", run_id)
         os.makedirs(snaps, exist_ok=True)
         want = {}

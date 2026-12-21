@@ -189,6 +189,36 @@ class Run(unittest.TestCase):
             harness.run(c, "lrscheduler-p2p", "fine", "churn", 1)
 
 
+class ShapeTest(unittest.TestCase):
+    def cluster(self, shaped, shows):
+        calls = []
+
+        def node_exec(n, cmd):
+            calls.append((n["name"], cmd))
+            return shows.pop(0) if cmd.endswith("show") else ""
+        c = harness.Cluster(dict(SPEC, shaped_mbps=shaped), kubectl=boom, node_exec=node_exec)
+        return c, calls
+
+    def test_every_node_gets_the_limit_and_is_read_back(self):
+        c, calls = self.cluster(2.5, ["2.5\n"] * len(SPEC["nodes"]))
+        harness.shape(c)
+        names = [n["name"] for n in SPEC["nodes"]]
+        self.assertEqual(calls, [x for n in names for x in [(n, "k3snix-shape 2.5"), (n, "k3snix-shape show")]])
+
+    def test_unshaped_clears_a_leftover_limit(self):
+        c, calls = self.cluster(None, ["off"] * len(SPEC["nodes"]))
+        harness.shape(c)
+        self.assertEqual(calls[0][1], "k3snix-shape off")
+
+    def test_a_limit_not_in_force_fails_the_run(self):
+        c, _ = self.cluster(10, ["off"])
+        with self.assertRaisesRegex(RuntimeError, "tc limit is off, want 10"):
+            harness.shape(c)
+        c, _ = self.cluster(None, ["30"])
+        with self.assertRaisesRegex(RuntimeError, "tc limit is 30, want off"):
+            harness.shape(c)
+
+
 class FakeCluster:
     """Pods are scheduled on the first poll after submission and Ready on
     the second; the clock moves 1 s per poll."""
