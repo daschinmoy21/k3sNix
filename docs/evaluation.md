@@ -384,11 +384,12 @@ runs, not a data point.
 
 | Date | Commit | Test | Result |
 |---|---|---|---|
-| 2026-12-21 | 55deecd | `goTests`, `comparison` | pass |
-| 2026-12-21 | 55deecd | `cluster-containerd` (B0, B1, B2, B4, B5) | pass; burst: warm node damped after the first replica, 3 of 6 on it by default tie-breaks |
-| 2026-12-21 | 55deecd | `p2p` (B3) | pass |
-| 2026-12-21 | 55deecd | `hoststore-containerd`, `hoststore-docker`, `agent-nix` | pass |
-| 2026-12-21 | 55deecd, burst check counting pods instead of reading traces | `cluster-docker` (B0, B1, B2, B4, B5) | pass; burst: 2 of 6 on the warm node |
+| 2026-12-21 | 5d83653 | `goTests`, `comparison` | pass |
+| 2026-12-21 | 5d83653 | `p2p` (B3) | pass |
+| 2026-12-21 | 5d83653 | `hoststore-containerd`, `hoststore-docker`, `agent-nix` | pass |
+| 2026-12-21 | b74b72e | `cluster-containerd` (B0, B1, B2, B4, B5) | pass |
+| 2026-12-21 | b74b72e | `cluster-docker` (B0, B1, B2, B4, B5) | pass; burst: warm node damped after the first replica, 1 of 6 on it |
+| 2026-12-21 | b74b72e | k3d smoke (`hack/test k3d`) | pass |
 
 ## Run plan
 
