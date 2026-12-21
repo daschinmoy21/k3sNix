@@ -124,6 +124,14 @@ func (s *Server) Reconcile() (int, error) {
 		// Without the kubelet directory every pod would look deleted.
 		return 0, fmt.Errorf("pods dir: %w", err)
 	}
+	if s.SelfPodUID != "" {
+		// A directory that exists but is not the one the kubelet uses
+		// would make every pod look deleted too.
+		if _, err := os.Stat(filepath.Join(s.PodsDir, s.SelfPodUID)); err != nil {
+			return 0, fmt.Errorf("pods dir %s does not hold this agent's own pod %s, so it is not the kubelet's live pod directory; removing no root: %w",
+				s.PodsDir, s.SelfPodUID, err)
+		}
+	}
 	// Holds a crashed agent left behind would keep their paths forever.
 	// With no fetch running, none is live.
 	if s.gcMu.TryLock() {
