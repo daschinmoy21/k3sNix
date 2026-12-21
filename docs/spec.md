@@ -106,6 +106,10 @@ score = round(10 × (1 − missing ÷ max(closure, scale)) × load)
   `-high-spread` is the spread of CPU use across the candidate nodes, while
   LRScheduler's h_STD is one node's CPU/memory imbalance, `|cpu − mem| / 2`
   (Eq. 11). Only CPU use is scored.
+- A node the extender ranked top for a closure in the last `-recent-window`
+  (10 s) scores as cold for that closure, so a burst's later replicas are left
+  to the balance plugins. The load factor alone cannot do this: a burst lands
+  before any CPU sample rises (#63).
 - If an agent times out, errors or sends an unusable reply, its node scores as
   cold. If the extender itself fails, default scheduling decides.
 - The scale and factors are starting points, tuned from the §6 runs and then

@@ -22,6 +22,10 @@
 #     coreutils anyway
 #   - hack/harness.py (#59) runs churn once on every arm this runtime has
 #     (B0, B1, B2 coarse and fine, B4, B5), and every pod becomes Ready
+#   - spec.md section 7 gates the unit tests cannot show (#63): the cold
+#     worker ends holding the whole closure (5); a taint keeps a pod off
+#     the warm node, and a burst does not pile onto it (9); with the
+#     extender gone, k3snix pods still schedule (8)
 #   - k3snix-store-state (#60) resets every worker to cold, re-pushes a
 #     deleted image to the registry, seeds a closure and an image, and
 #     snapshots what a real deploy (skew) leaves behind
@@ -284,6 +288,33 @@ pkgs.testers.runNixOSTest {
         assert scores == {w: (10 if w == warm else 0) for w in workers}, scores
         assert pod_node("placed") == warm, (pod_node("placed"), scores)
 
+    with subtest("gate 9: cache attraction never overrides a filter"):
+        kubectl(f"taint node {warm} k3snix.io/gate=9:NoSchedule")
+        apply(bare_pod("filtered", placed_root))
+        wait_phase("filtered")
+        assert pod_node("filtered") != warm, pod_node("filtered")
+        kubectl(f"taint node {warm} k3snix.io/gate-")
+
+    with subtest("gate 9: a burst does not pile onto the warm node"):
+        # Past the extender's -recent-window (10 s) from "placed", so the
+        # burst starts with the warm node attracting.
+        server.sleep(11)
+        burst = [f"burst-{i}" for i in range(6)]
+        apply("\n---\n".join(bare_pod(p, placed_root) for p in burst))
+        for p in burst:
+            wait_phase(p)
+        on = [pod_node(p) for p in burst]
+        for p in burst:
+            print(p, pod_node(p), json.dumps([(n["node"], n["score"], n.get("recent", False)) for n in trace(p)["nodes"]]))
+        # The extender's part: after the first replica the warm node is
+        # damped and outscores no one. Ties are then the default plugins'
+        # (in a run they put 3 of 6 on it), so no exact count is asserted.
+        for p in burst[1:]:
+            by_node = {n["node"]: n for n in trace(p)["nodes"]}
+            assert by_node[warm].get("recent") and \
+                by_node[warm]["score"] == min(n["score"] for n in by_node.values()), (p, by_node)
+        assert on.count(warm) < len(burst), on
+
     # Every node holds nearly all of hello, so the scores barely differ and
     # this is no placement test (unrelated-b above is): it checks the
     # extender sees what each worker is missing.
@@ -319,7 +350,9 @@ pkgs.testers.runNixOSTest {
         assert r["fetched_bytes"] > 0 and r["peer_bytes"] == r["fetched_bytes"] and r["origin_bytes"] == 0, r
         assert metric(cold, "k3snix_fetch_peer_bytes") == r["peer_bytes"]
         assert metric(warm, "k3snix_nar_bytes_served") - served >= r["peer_bytes"]
-        workers[cold].succeed(f"nix-store --verify-path {hello_root}")
+        # Gate 5: the store diff shows the whole closure, valid.
+        paths = " ".join(p["path"] for p in manifests["share-a"]["paths"])
+        workers[cold].succeed(f"nix-store --verify-path {paths}")
 
     with subtest("coreutils runs under both arms from a read-only store"):
         run_pod("tools-k3snix", tools_root, ["$(ROOT)/bin/sleep", "3600"], "k3snix")
@@ -424,5 +457,12 @@ pkgs.testers.runNixOSTest {
     with subtest("harness: churn once on every arm"):
         run_harness(server, workers, runtime, registry, manifests)
         reset_all()
+
+    # Last: the extender stays down.
+    with subtest("gate 8: with the extender gone, k3snix pods still schedule"):
+        kubectl("-n k3snix scale deployment/k3snix-extender --replicas=0")
+        server.wait_until_succeeds("test -z \"$(kubectl -n k3snix get pods -l app=k3snix-extender -o name)\"", timeout=120)
+        apply(bare_pod("no-extender", placed_root))
+        wait_phase("no-extender")
   '';
 }

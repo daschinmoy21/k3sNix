@@ -40,6 +40,7 @@ const (
 	DefaultHighCPU      = 0.6
 	DefaultHighSpread   = 0.16
 	DefaultLoadedFactor = 0.25
+	DefaultRecentWindow = 10 * time.Second
 )
 
 const (
@@ -80,10 +81,19 @@ type Server struct {
 	HighSpread   float64
 	LoadedFactor float64
 
+	// RecentWindow spreads a burst (spec.md §7 gate 9). A node this
+	// extender ranked top for a closure scores as a cold node for that
+	// closure until the window passes, so the next replicas are left to
+	// the balance plugins: the load factor reacts too late, as a burst
+	// lands before any CPU sample rises. Zero turns it off.
+	RecentWindow time.Duration
+
 	Client *http.Client
 	Log    *log.Logger
+	now    func() time.Time // for tests
 
 	mu        sync.Mutex
+	recent    map[string]map[string]time.Time // closure → node → when ranked top
 	cycles    int64
 	unknown   int64 // cycles for a pod without a known closure
 	agentErrs int64
@@ -100,6 +110,8 @@ func New(cat *closure.Catalog) *Server {
 		HighCPU:      DefaultHighCPU,
 		HighSpread:   DefaultHighSpread,
 		LoadedFactor: DefaultLoadedFactor,
+		RecentWindow: DefaultRecentWindow,
+		now:          time.Now,
 		Client:       &http.Client{},
 		Log:          log.New(os.Stderr, "k3snix-extender ", log.LstdFlags),
 	}
@@ -190,6 +202,7 @@ type NodeTrace struct {
 	CPUUtil      *float64 `json:"cpu_util,omitempty"`
 	MemoryUtil   *float64 `json:"mem_util,omitempty"`
 	LoadFactor   *float64 `json:"load_factor,omitempty"` // absent when the cycle was skipped
+	Recent       bool     `json:"recent,omitempty"`      // ranked top for this closure within RecentWindow, so scored as cold
 	Score        int64    `json:"score"`
 	Error        string   `json:"error,omitempty"`
 }
@@ -303,6 +316,7 @@ func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nod
 	}
 	spread := stddev(cpus)
 	size := closureBytes(c)
+	recent := s.takeRecent(id)
 	for i := range traces {
 		t := &traces[i]
 		factor := 1.0
@@ -318,9 +332,73 @@ func (s *Server) scoreAll(ctx context.Context, c closure.Closure, id string, nod
 			// below ScaleBytes.
 			missing, total = size, size
 		}
+		if recent[t.Node] {
+			t.Recent = true
+			missing, total = size, size
+		}
 		t.Score = Score(missing, total, s.ScaleBytes, factor)
 	}
+	s.markRecent(id, traces)
 	return spread
+}
+
+// takeRecent returns the nodes ranked top for closure id within
+// RecentWindow, dropping older entries.
+func (s *Server) takeRecent(id string) map[string]bool {
+	out := map[string]bool{}
+	if s.RecentWindow <= 0 {
+		return out
+	}
+	now := s.clock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for node, at := range s.recent[id] {
+		if now.Sub(at) < s.RecentWindow {
+			out[node] = true
+		} else {
+			delete(s.recent[id], node)
+		}
+	}
+	return out
+}
+
+// markRecent records the nodes with this cycle's top positive score, which
+// the scheduler most likely binds, since the extender's weight outweighs
+// the other scores. Every tied node is recorded: which one wins is unknown.
+// A node already marked keeps its first time, so the window is not
+// extended by the cycles it damps.
+func (s *Server) markRecent(id string, traces []NodeTrace) {
+	if s.RecentWindow <= 0 {
+		return
+	}
+	var top int64
+	for _, t := range traces {
+		top = max(top, t.Score)
+	}
+	if top == 0 {
+		return
+	}
+	now := s.clock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recent == nil {
+		s.recent = map[string]map[string]time.Time{}
+	}
+	if s.recent[id] == nil {
+		s.recent[id] = map[string]time.Time{}
+	}
+	for _, t := range traces {
+		if _, ok := s.recent[id][t.Node]; t.Score == top && !ok {
+			s.recent[id][t.Node] = now
+		}
+	}
+}
+
+func (s *Server) clock() time.Time {
+	if s.now == nil {
+		return time.Now()
+	}
+	return s.now()
 }
 
 // closureBytes is the closure's total NAR size in the catalog.

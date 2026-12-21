@@ -352,6 +352,39 @@ registry's transfers. `nix build .#tests.cluster-containerd -L` (and
 `nix build .#tests.p2p -L` runs it on B3, after checking that a worker pulls
 an image from its peer while the registry is stopped.
 
+## Correctness gates
+
+[spec.md §7](./spec.md#7-correctness-gates): no timing from an arm is
+reported until every gate passes on that arm and runtime on the `local`
+cluster. What proves each gate (#63), with unit tests from `nix flake check`
+and VM tests from `nix build .#tests.<name> -L`:
+
+| Gate | Arms | Unit tests | VM tests |
+|---|---|---|---|
+| 1 Integrity | B4, B5 | `TestFetchSkipsCorruptPeer`, `TestFetchFailsOnCorruptOriginAndLeavesNoPartialPath`, `TestNARRefusedWhenDumpDisagreesWithCatalog`, `TestOriginNARProbeRejectsBadNAR` | `agent-nix`, `cluster-*`: `nix-store --verify-path` on fetched paths |
+| 2 No partial visibility | B4, B5 | `TestFetchFailsWithoutSourceAndLeavesNoPartialPath`, `TestFetchRetryAfterMidClosureFailureFetchesOnlyTheRest`, `TestDumpEvictionRemovesTempFile`, `TestRestoreRefusesExistingDestination`, `TestSkipsPathsNixIsWriting` | |
+| 3 Coalescing | B4, B5 | `TestFetchCoalescesConcurrentRequests`, `TestCoalescedDump`, `TestCoalescedWaitersShareOneSlot`, `TestLeaderCancelDoesNotFailWaiters` | |
+| 4 Peers before origin | B4, B5 | `TestFetchOriginThenPeer`, `TestFetchFallsBackFromUnreachablePeer` | `cluster-*`: a cold worker's fetch is all peer bytes, by its counters and the peer's |
+| 5 Delta only | B4, B5 | `TestFetchOnlyTheDelta` | `cluster-*`: fetched = predicted = the extender's missing bytes, and the cold worker ends holding the whole closure |
+| 6 Read-only store | B4, B5 | | `hoststore-*`, `cluster-*`: a pod's write to `/nix/store` fails |
+| 7 GC safety | B4, B5 | `TestPodRootsKeepSharedPaths`, `TestRunningCollectionKeepsPathsCountedValid`, `TestReconcileDropsHoldsOnlyWhenNoFetchRuns` | `cluster-*`: roots keep hello through `nix-collect-garbage` until its pods go |
+| 8 Fallback | B5, B2 | `TestPrioritizeAgentTimeoutScoresZero`, `TestFailedAgentScoresAsColdNode`, `TestPrioritizeBadAgentRepliesScoreZero`; B2: `TestRefreshKeepsGoingPastATagThatFails`, `TestLayerScoreOfAnUnknownImageIsZero` | `cluster-*`: with the extender scaled to 0, a k3snix pod still schedules |
+| 9 Resource fit | B5, B2 | `TestFilterPassesNodesThrough`, `TestLoadedWarmNodeLosesOnSmallClosure`, `TestBurstSpreadsOffTheWarmNode`; B2: `TestScoreWeighsTheLayerShareByTheNodesLoad` | `cluster-*`: a taint keeps a pod off the only warm node, and a burst of six does not pile onto it |
+| 10 Same software | B0 to B3 | `TestCheckRejectsImageThatDiffersFromManifest`, `TestCheckRejectsDifferentPathlessLayers` | `checks.comparison`: every image holds exactly its closure's paths plus the shared layer |
+| 11 Placement explained | B5 | `TestSkippedCycleTraceHasNoLoadFactor` | `cluster-*`: the placed node has the top logged score |
+
+Gates 1 to 7 are about the agent's delivery, which only the host-store arms
+use; the OCI arms get the runtime's own pull, checked by layer digest. Gates
+8, 9 and 11 are about a scorer: B5's extender, and for 8 and 9 B2's plugin.
+Every arm also runs churn once through `hack/harness.py`, and every pod must
+become Ready: `cluster-*` for B0, B1, B2, B4 and B5, `p2p` for B3.
+
+Passes, one row each. A failing gate is a bug to fix before the measured
+runs, not a data point.
+
+| Date | Commit | Test | Result |
+|---|---|---|---|
+
 ## Run plan
 
 - `local`: every arm and runtime once, as a correctness pass. For the
