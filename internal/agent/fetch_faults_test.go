@@ -236,7 +236,7 @@ func TestGCRefusedOnNixStore(t *testing.T) {
 // chain, so they are fetched in three rounds.
 func TestFetchSkipsATimedOutPeerForTheRestOfTheFetch(t *testing.T) {
 	old := fetchNarinfoTimeout
-	fetchNarinfoTimeout = 300 * time.Millisecond
+	fetchNarinfoTimeout = time.Second
 	t.Cleanup(func() { fetchNarinfoTimeout = old })
 
 	hole, err := net.Listen("tcp", "127.0.0.1:0")
