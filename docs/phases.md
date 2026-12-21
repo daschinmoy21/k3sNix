@@ -136,7 +136,8 @@ container posts `{"root", "pod_uid"}` to the node agent's `/v1/fetch`; after
 the fetch the agent links `-gcroots-dir/<pod uid>` to the closure root and
 removes the link once the pod's directory leaves `-kubelet-pods-dir`. On a
 `-materialize=dir` store `POST /v1/gc` deletes every catalog path no root
-needs; on a Nix node the roots sit under `/nix/var/nix/gcroots` and
+needs, and while a fetch runs it answers 503 with `Retry-After` rather than
+wait and stall the fetches behind it (#94); on a Nix node the roots sit under `/nix/var/nix/gcroots` and
 `nix-collect-garbage` honours them. A fetch first realises the paths the node
 already has, which registers them as temporary roots, so a collection that is
 already running keeps them too, and any it deleted first are fetched again

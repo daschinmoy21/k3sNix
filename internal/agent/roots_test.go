@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"k3snix/internal/closure"
 	"k3snix/internal/nar"
@@ -253,5 +254,49 @@ func TestAddRootRefusesAMissingRoot(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(n.RootsDir, uidA)); err == nil {
 		t.Fatal("root written for a path the store lacks")
+	}
+}
+
+// #94: a GC that arrives during a fetch is refused at once instead of
+// queueing behind it, so it never holds up the fetches that come after it.
+func TestGCDuringAFetchIsRefusedAtOnce(t *testing.T) {
+	f := newFetchFixture(t)
+	n, srv := f.serve(t, t.TempDir(), nil)
+	n.RootsDir = t.TempDir()
+	n.PodsDir = t.TempDir()
+
+	n.gcMu.RLock() // a fetch is running
+	fetching := true
+	// Released on failure too, or closing the server would wait forever
+	// on a GC handler blocked behind this lock.
+	t.Cleanup(func() {
+		if fetching {
+			n.gcMu.RUnlock()
+		}
+	})
+	start := time.Now()
+	// Bounded: a GC that waits for the fetch would hang here.
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Post(srv.URL+"/v1/gc", "application/json", nil)
+	if err != nil {
+		t.Fatalf("gc during a fetch did not answer: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("gc during a fetch: %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("gc waited %v for the fetch", took)
+	}
+	// Nothing is left waiting: another fetch takes the lock at once.
+	if !n.gcMu.TryRLock() {
+		t.Fatal("a new fetch is blocked after the refused gc")
+	}
+	n.gcMu.RUnlock()
+	n.gcMu.RUnlock()
+	fetching = false
+
+	if code, _, raw := postGC(t, srv.URL); code != http.StatusOK {
+		t.Fatalf("gc with no fetch running: %d %s", code, raw)
 	}
 }

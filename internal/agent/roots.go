@@ -196,7 +196,13 @@ func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// No fetch runs while the live set is computed and paths are removed.
-	s.gcMu.Lock()
+	// TryLock, not Lock: a waiting Lock would block every new fetch until
+	// the running ones finish (#94), so a GC during a fetch is refused.
+	if !s.gcMu.TryLock() {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "a fetch is running; retry the gc", http.StatusServiceUnavailable)
+		return
+	}
 	defer s.gcMu.Unlock()
 	roots, err := s.roots()
 	if err != nil {
