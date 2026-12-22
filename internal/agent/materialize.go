@@ -31,12 +31,22 @@ const dirTmpPrefix = ".k3snix-tmp-"
 
 // RemoveStale deletes the restore trees an agent killed mid-restore left in
 // the store (#98). Call it before serving, when no restore can be running.
+// It returns the trees actually removed, and an error for any it could not.
 func (d DirMaterializer) RemoveStale() ([]string, error) {
 	stale, err := filepath.Glob(filepath.Join(d.Dir, dirTmpPrefix+"*"))
-	for _, p := range stale {
-		removeTree(p)
+	if err != nil {
+		return nil, err
 	}
-	return stale, err
+	var removed []string
+	var errs []error
+	for _, p := range stale {
+		if err := removeTree(p); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed = append(removed, p)
+	}
+	return removed, errors.Join(errs...)
 }
 
 func (d DirMaterializer) Materialize(p closure.Path, f *os.File, _ map[string]closure.Path) error {
@@ -240,12 +250,12 @@ func randomSuffix() string {
 }
 
 // removeTree removes a partly restored path whose files are read-only.
-func removeTree(dir string) {
+func removeTree(dir string) error {
 	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
 			os.Chmod(p, 0o755)
 		}
 		return nil
 	})
-	os.RemoveAll(dir)
+	return os.RemoveAll(dir)
 }

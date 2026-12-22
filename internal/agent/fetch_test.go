@@ -624,3 +624,21 @@ func TestRemoveStaleRestores(t *testing.T) {
 		t.Fatalf("store path removed: %v", err)
 	}
 }
+
+// A tree that cannot be deleted is reported as an error, not as removed.
+func TestRemoveStaleReportsFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	stale := filepath.Join(dir, dirTmpPrefix+"x1y2-"+fAppName)
+	mustDir(t, stale)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	got, err := DirMaterializer{Dir: dir}.RemoveStale()
+	if len(got) != 0 || err == nil || !strings.Contains(err.Error(), stale) {
+		t.Fatalf("RemoveStale = %v, %v; want nothing removed and an error naming %s", got, err, stale)
+	}
+}

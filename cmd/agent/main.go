@@ -94,11 +94,12 @@ func main() {
 	case "dir":
 		d := agent.DirMaterializer{Dir: *store}
 		stale, err := d.RemoveStale()
-		if err != nil {
-			log.Fatalf("remove stale restores: %v", err)
-		}
 		if len(stale) > 0 {
 			log.Printf("removed %d restores an earlier agent left unfinished: %v", len(stale), stale)
+		}
+		if err != nil {
+			// A leftover only wastes disk; not starting would be worse.
+			log.Printf("warning: remove stale restores: %v", err)
 		}
 		s.Materializer = d
 	case "nix":
