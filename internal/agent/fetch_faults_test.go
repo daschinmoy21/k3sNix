@@ -277,3 +277,26 @@ func TestFetchSkipsATimedOutPeerForTheRestOfTheFetch(t *testing.T) {
 	}
 	f.assertSameNARs(t, dir)
 }
+
+// #92: without -gcroots-dir no pod holds a root, so a GC would delete every
+// path the store holds. It is refused and removes nothing.
+func TestGCRefusedWithoutRootsDir(t *testing.T) {
+	f := newFetchFixture(t)
+	_, origin := f.serve(t, f.origin, nil)
+	dir := t.TempDir()
+	n, srv := f.serve(t, dir, nil)
+	n.Origin = origin.URL
+	if code, _, raw := postFetch(t, srv.URL, `{"label":"app"}`); code != http.StatusOK {
+		t.Fatalf("fetch: %d %s", code, raw)
+	}
+	resp, err := http.Post(srv.URL+"/v1/gc", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "-gcroots-dir") {
+		t.Fatalf("gc without -gcroots-dir: %d %q, want 400 naming -gcroots-dir", resp.StatusCode, body)
+	}
+	f.assertSameNARs(t, dir)
+}

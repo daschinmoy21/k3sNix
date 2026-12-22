@@ -226,6 +226,12 @@ func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no catalog", http.StatusBadRequest)
 		return
 	}
+	// Without -gcroots-dir no pod can hold a root, so every catalog path
+	// would look dead, including those running pods use (#92).
+	if s.RootsDir == "" {
+		http.Error(w, "gc needs -gcroots-dir: without pod roots every catalog path looks unused", http.StatusBadRequest)
+		return
+	}
 	// No fetch runs while the live set is computed and paths are removed.
 	// TryLock, not Lock: a waiting Lock would block every new fetch until
 	// the running ones finish (#94), so a GC during a fetch is refused.
