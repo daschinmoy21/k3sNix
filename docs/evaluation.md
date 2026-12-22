@@ -233,6 +233,26 @@ Rules:
   checks those differences. `k3snix-snapshotter` is not yet a variant: it is
   added, importing `nixosModules.k3s-with-snapshotter`, only if the #1 spike
   succeeds.
+- `hack/provision.py` builds the `netcup` and `gcp` clusters (#62). Each
+  node runs `nixosModules.cluster-node` (`nix/cluster-node.nix`): the node
+  module plus a disko disk layout, a boot loader that works on BIOS and UEFI,
+  DHCP on `eth0`, root SSH by key, and on netcup WireGuard (`wg0`,
+  `10.70.0.0/24`) as the private network; on GCP it is the VPC's internal
+  network on `eth0`. `lib.clusterNodes` turns a cluster file into one
+  configuration per node, and the `clusterNodes` flake check evaluates
+  sample netcup and GCP clusters.
+
+  `gcp-create` makes n2 VMs in one zone with standard provisioning (no
+  spot) and `gcp-delete` removes them; `netcup-init` takes existing VPS,
+  one per node. `install` puts NixOS on every node with nixos-anywhere,
+  copying the join token, WireGuard key and a pre-made SSH host key to the
+  node's disk (never the store), and pins that host key for every later
+  SSH. `switch` rebuilds the nodes for another arm or runtime and relabels
+  them, since K3s sets `--node-label` only when a node joins. `measure`
+  runs ping and iperf3 between every pair of nodes on the private network
+  and records the median RTT and the lowest bandwidth in the cluster file,
+  which is also the harness's. The API server listens only privately;
+  `tunnel` forwards it to `localhost:6443` for `kubectl` and the harness.
 - At least one server and three workers per cluster (the paper used one and
   four).
 - The agent (9860), origin, and registry listen only on the private network.
@@ -442,4 +462,5 @@ speedup figure.
 
 ## Open questions
 
-- netcup node count: one VPS cannot host a three-node cluster by itself.
+- netcup node count: resolved in #62. One VPS per node, so four VPS for
+  one server and three workers, joined by WireGuard.

@@ -9,6 +9,12 @@
     nixpkgs-bench-old.url = "github:NixOS/nixpkgs/ac9f11f49cec3a6e035ce1bb25da2250a9995b78";
     nixpkgs-bench-prev.url = "github:NixOS/nixpkgs/27fe68d2add1f660c1b5c41b57eda5390ceba5a4";
     nixpkgs-bench-next.url = "github:NixOS/nixpkgs/e7f6af21a896e26acd76b5f7325882c0696709e5";
+    # Real clusters (#62): disk layout, and installing over SSH.
+    disko.url = "github:nix-community/disko";
+    disko.inputs.nixpkgs.follows = "nixpkgs";
+    nixos-anywhere.url = "github:nix-community/nixos-anywhere";
+    nixos-anywhere.inputs.nixpkgs.follows = "nixpkgs";
+    nixos-anywhere.inputs.disko.follows = "disko";
   };
 
   outputs =
@@ -19,6 +25,8 @@
       nixpkgs-bench-old,
       nixpkgs-bench-prev,
       nixpkgs-bench-next,
+      disko,
+      nixos-anywhere,
     }:
     let
       system = "x86_64-linux";
@@ -309,6 +317,10 @@
           nix
           gnused
           skopeo
+          # hack/provision.py; gcloud comes from the Google Cloud SDK.
+          nixos-anywhere.packages.${system}.default
+          nixos-rebuild
+          wireguard-tools
         ];
         shellHook = ''
           echo "k3snix dev shell (go $(go version | cut -d' ' -f3))"
@@ -325,6 +337,23 @@
           ci = ociImages;
           bench = ociImagesBench;
         };
+      };
+
+      # A node on a real machine (#62): the node module plus disks, boot,
+      # network, SSH and netcup's WireGuard (nix/cluster-node.nix).
+      nixosModules.cluster-node = {
+        imports = [
+          disko.nixosModules.disko
+          self.nixosModules.node
+          ./nix/cluster-node.nix
+        ];
+      };
+
+      # One NixOS configuration per node of a cluster file written by
+      # hack/provision.py, which builds its cluster's flake from this.
+      lib.clusterNodes = import ./nix/cluster.nix {
+        inherit nixpkgs;
+        modules = [ self.nixosModules.cluster-node ];
       };
 
       nixosModules.k3s-with-snapshotter =
@@ -352,6 +381,10 @@
         nodeVariants = import ./nix/node-variants.nix {
           inherit pkgs nixpkgs;
           nodeModule = self.nixosModules.node;
+        };
+        clusterNodes = import ./nix/cluster-check.nix {
+          inherit pkgs;
+          clusterNodes = self.lib.clusterNodes;
         };
       };
     };
