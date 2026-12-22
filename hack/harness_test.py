@@ -200,6 +200,8 @@ class ScaleBytes(unittest.TestCase):
         self.assertEqual(self.scale(["--scale-bytes", "1048576"]), 1048576)
         self.assertEqual(self.scale(["-listen=:9870", "-scale-bytes-x=5"]), harness.EXTENDER_DEFAULT_SCALE_BYTES)
         self.assertEqual(self.scale([]), 256 << 20)
+        with self.assertRaisesRegex(ValueError, "no value"):
+            self.scale(["-listen=:9870", "-scale-bytes"])
 
     def test_default_matches_the_extender(self):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "internal", "extender", "extender.go")).read()

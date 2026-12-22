@@ -437,6 +437,8 @@ def extender_scale_bytes(cluster):
     for i, a in enumerate(args):
         flag, eq, value = a.lstrip("-").partition("=")
         if a.startswith("-") and flag == "scale-bytes":
+            if not eq and i + 1 == len(args):
+                raise ValueError("k3snix-extender: -scale-bytes is the last argument and has no value")
             return int(value if eq else args[i + 1])
     return EXTENDER_DEFAULT_SCALE_BYTES
 
