@@ -25,12 +25,26 @@ type DirMaterializer struct {
 	Dir string
 }
 
+// dirTmpPrefix names a restore in progress. The dot keeps it out of the
+// inventory and /v1/gc.
+const dirTmpPrefix = ".k3snix-tmp-"
+
+// RemoveStale deletes the restore trees an agent killed mid-restore left in
+// the store (#98). Call it before serving, when no restore can be running.
+func (d DirMaterializer) RemoveStale() ([]string, error) {
+	stale, err := filepath.Glob(filepath.Join(d.Dir, dirTmpPrefix+"*"))
+	for _, p := range stale {
+		removeTree(p)
+	}
+	return stale, err
+}
+
 func (d DirMaterializer) Materialize(p closure.Path, f *os.File, _ map[string]closure.Path) error {
 	final := filepath.Join(d.Dir, filepath.Base(p.Path))
 	if _, err := os.Lstat(final); err == nil {
 		return nil // installed meanwhile, by another request or nix
 	}
-	tmp := filepath.Join(d.Dir, ".k3snix-tmp-"+randomSuffix()+"-"+filepath.Base(p.Path))
+	tmp := filepath.Join(d.Dir, dirTmpPrefix+randomSuffix()+"-"+filepath.Base(p.Path))
 	if err := nar.Restore(f, tmp); err != nil {
 		removeTree(tmp)
 		return err

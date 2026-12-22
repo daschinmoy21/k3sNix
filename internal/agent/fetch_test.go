@@ -599,3 +599,28 @@ func TestValidityErrorsCarryNixOutput(t *testing.T) {
 		t.Fatalf("error %v lacks nix-store's message", err)
 	}
 }
+
+// #98: an agent killed mid-restore leaves a .k3snix-tmp-* tree, read-only
+// like a finished one. RemoveStale deletes it and nothing else.
+func TestRemoveStaleRestores(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, dirTmpPrefix+"x1y2-"+fAppName)
+	mustDir(t, filepath.Join(stale, "bin"))
+	mustFile(t, filepath.Join(stale, "bin", "app"), []byte("half"))
+	for _, p := range []string{filepath.Join(stale, "bin"), stale} {
+		if err := os.Chmod(p, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustDir(t, filepath.Join(dir, fLibName))
+	got, err := DirMaterializer{Dir: dir}.RemoveStale()
+	if err != nil || len(got) != 1 || got[0] != stale {
+		t.Fatalf("RemoveStale = %v, %v; want [%s]", got, err, stale)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale restore still there: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, fLibName)); err != nil {
+		t.Fatalf("store path removed: %v", err)
+	}
+}
