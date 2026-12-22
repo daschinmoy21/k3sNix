@@ -27,9 +27,14 @@ import (
 // podUID matches a Kubernetes UID: hex digits and dashes.
 var podUID = regexp.MustCompile(`^[0-9a-f-]{1,64}$`)
 
+// errRootConflict: the pod already roots another closure. Moving the root
+// would leave the first closure unprotected while the pod runs (#97).
+var errRootConflict = errors.New("pod already roots another closure")
+
 // addRoot points RootsDir/uid at the closure's root path, atomically. The
 // link names the path under the host's store directory, since Nix on the
-// host is what reads the roots.
+// host is what reads the roots. A pod roots one closure: the same one again
+// is a no-op, another is errRootConflict.
 func (s *Server) addRoot(uid string, c closure.Closure) error {
 	if s.RootsDir == "" {
 		return errors.New("pod roots are disabled (no -gcroots-dir)")
@@ -47,12 +52,20 @@ func (s *Server) addRoot(uid string, c closure.Closure) error {
 		return err
 	}
 	target := filepath.Join(s.nixStoreDir(), filepath.Base(c.Root))
+	// One lock for the check and the rename, which also keeps two fetches
+	// for one pod off the shared temp link (#97).
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
+	link := filepath.Join(s.RootsDir, uid)
+	if old, err := os.Readlink(link); err == nil && old != target {
+		return fmt.Errorf("%w: pod %s roots %s, not %s", errRootConflict, uid, filepath.Base(old), filepath.Base(target))
+	}
 	tmp := filepath.Join(s.RootsDir, ".tmp-"+uid)
 	os.Remove(tmp)
 	if err := os.Symlink(target, tmp); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(s.RootsDir, uid))
+	return os.Rename(tmp, link)
 }
 
 // holdPrefix names the per-fetch root directories in RootsDir. The dot
