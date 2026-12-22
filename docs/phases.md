@@ -136,8 +136,12 @@ container posts `{"root", "pod_uid"}` to the node agent's `/v1/fetch`; after
 the fetch the agent links `-gcroots-dir/<pod uid>` to the closure root and
 removes the link once the pod's directory leaves `-kubelet-pods-dir`. On a
 `-materialize=dir` store `POST /v1/gc` deletes every catalog path no root
-needs; on a Nix node the roots sit under `/nix/var/nix/gcroots` and
-`nix-collect-garbage` honours them. A fetch first realises the paths the node
+needs. While a fetch runs it answers 503 with `Retry-After` rather than wait
+and stall the fetches behind it (#94), so under steady fetch load a GC can be
+refused again and again: a caller that loops should retry after the given
+delay and give up after a bound, or collect between runs. On a Nix node the
+roots sit under `/nix/var/nix/gcroots` and `nix-collect-garbage` honours
+them. A fetch first realises the paths the node
 already has, which registers them as temporary roots, so a collection that is
 already running keeps them too, and any it deleted first are fetched again
 (#81). The k3d smoke covers containerd; the VM
