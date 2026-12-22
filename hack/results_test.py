@@ -43,6 +43,7 @@ def result(arm="k3snix", b="B5", granularity=None, runtime="containerd",
             "b": b, "granularity": granularity, "workloads": workloads, "scenario": scenario,
             "store_state": STATE.get(scenario, "cold"),
             "shaped_mbps": None,
+            "scale_bytes": 0 if arm == "k3snix" else None,
             "gap_s": gap if several else None,
             "replicas": len(ready) if scenario == "burst" else None,
             "repetition": repetition, "seed": 7, "commit": "abc1234",
@@ -66,6 +67,16 @@ class Validate(unittest.TestCase):
     def bad(self, doc, msg):
         with self.assertRaisesRegex(res.Invalid, msg):
             res.validate(doc)
+
+    def test_scale_bytes_only_and_always_for_k3snix(self):
+        d = result()
+        d["run"]["scale_bytes"] = None
+        self.bad(d, "scale_bytes")
+        d["run"]["scale_bytes"] = -1
+        self.bad(d, "scale_bytes")
+        d = result("vanilla", "B0", "coarse")
+        d["run"]["scale_bytes"] = 0
+        self.bad(d, "scale_bytes")
 
     def test_b_must_match_arm_and_granularity(self):
         self.bad(result("vanilla", "B0", "fine"), "is B1")
@@ -165,6 +176,12 @@ class Table(unittest.TestCase):
         # Unshaped first, then by bandwidth; warm after cold.
         self.assertEqual([r.split(" | ")[4:6] for r in rows],
                          [["cold", "–"], ["cold", "5"], ["cold", "30"], ["warm", "–"]])
+
+    def test_extender_scale_splits_rows(self):
+        docs = [result(), result()]
+        docs[1]["run"]["scale_bytes"] = 268435456
+        rows = pod_rows(docs)
+        self.assertEqual([r.split(" | ")[9] for r in rows], ["`k3snix`", "`k3snix` -scale-bytes=268435456"])
 
     def test_unscheduled_pod_and_cluster_table(self):
         d = result(ready=(1, None))

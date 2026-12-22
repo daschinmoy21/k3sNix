@@ -55,7 +55,9 @@ For each target and repetition:
   catalog-only agent origin, and start one real inventory agent per store.
   POST the same target manifest to all three `/v1/missing_bytes` endpoints.
   Require every answer to equal the model, choose the least missing bytes,
-  record all ties, and copy to the first tied node alphabetically. Measure
+  record all ties, and copy to the first tied node alphabetically. This is
+  held-share scoring, the extender's `-scale-bytes=0`, not the shipped
+  extender (see below). Measure
   the origin's `k3snix_nar_bytes_served` counter delta, then delete all stores.
 - **Vanilla, for each image style:** create a Pod with `default-scheduler`,
   `IfNotPresent`, no affinity and no `nodeName`. Record the actual binding
@@ -290,6 +292,27 @@ look partly shared and a hello node would get coarse-layer credit for churn. It 
 separately as per-image overhead. The live check does count it, and confirms
 that a node which holds any image does not fetch it again.
 
+### Which scoring rule
+
+Every k3snix placement in this document, live and modelled, uses
+**held-share scoring**: the node holding the largest share of the closure's
+bytes wins. That is the extender with `-scale-bytes=0`, which
+`deploy/30-extender.yaml` runs since #101. The flag's own default, 256 MiB
+([spec.md](./spec.md) section 4.3, #68), measures missing bytes against at
+least 256 MiB. Every closure here is under 50 MiB, so under that default the
+nodes barely differ. Score per node, default / `-scale-bytes=0`:
+
+| target | node-churn-v1 | node-hello | node-empty |
+|---|---|---|---|
+| churn-v1, churn-v2 | 10 / 10 | 10 / 0 | 10 / 0 |
+| churn-v3, churn-v4 | 10 / 9 | 10 / 0 | 10 / 0 |
+| share-a | 9 / 0 | 10 / 10 | 9 / 0 |
+| share-b | 8 / 0 | 10 / 7 | 8 / 0 |
+| unrelated-a, unrelated-b | 10 / 0 | 10 / 0 | 10 / 0 |
+
+An extender run with the flag's default would not make the placements
+below.
+
 ## Supporting byte model
 
 `nix develop -c nix build .#comparison` runs in the Nix sandbox. `oci-layers` hashes every
@@ -334,7 +357,8 @@ The unrelated pair shares nothing in any design: 100% missing on every node.
 
 ## Other baselines (model only)
 
-`result.json` also models `default-hoststore` (no placement signal, all nodes
+`result.json` models the `k3snix` arm with held-share scoring (see
+[Which scoring rule](#which-scoring-rule)). It also models `default-hoststore` (no placement signal, all nodes
 tie) and LRScheduler's byte-only layer term over whole images. Neither runs
 in the live cluster. Fine layers make the layer scorer choose the same
 nodes as k3snix for churn updates and shared-library targets. Coarse images

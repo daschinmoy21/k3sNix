@@ -86,6 +86,23 @@ reported as a comparison. The #1 spike is time-boxed; if nix-snapshotter does
 not run on K3s within it, the `k3snix-snapshotter` arm is dropped and the
 report says why.
 
+**Scoring rule of the `k3snix` arm.** The extender scores a node
+10 × (1 − missing ÷ max(closure size, `-scale-bytes`)). With `-scale-bytes=0`
+that is held-share scoring, the rule of the offline model
+(`internal/compare`), the live Docker comparison (`hack/k3s-docker-live.sh`),
+the k3d smoke and the NixOS cluster test, and `deploy/30-extender.yaml`
+runs it, so the measured `k3snix` arm uses it too. The flag's default,
+256 MiB ([spec.md](./spec.md) section 4.3), is above every bench closure
+(redis-next, the largest, is 188 MiB; nginx 50 MiB, curl 64 MiB, dense
+1 MiB): under it a node missing all of nginx still scores 8 against 10, and
+the load factor can outweigh the cache signal. Held share is also the rule
+LRScheduler's layer term follows, so the two arms are compared on the same
+cache signal (#101). One comparison run measures the default (see the run
+plan). Every run records the value its extender ran with as
+`run.scale_bytes`, read from the deployed extender (`hack/harness.py`; null
+for the arms the extender does not schedule), and the results table names
+any value other than 0 next to the arm.
+
 The `k3snix` extender weighs its cache score by node load in the same way as
 LRScheduler's dynamic weight (`h_CPU = 0.6`, `h_STD = 0.16`; see
 [phases.md](./phases.md), box 3), so the utilisation-spread metric compares
@@ -358,8 +375,8 @@ an image from its peer while the registry is stopped.
   host-store arms this is `nix build .#tests.cluster-containerd` and
   `.#tests.cluster-docker`: one server and three workers from
   `nixosModules.node`, the agent, extender and second scheduler from
-  `deploy/`, and extender placement, peer-first fetch and GC roots checked by
-  counters and the extender trace. The same test checks the registry: it
+  `deploy/`, and extender placement (held-share scoring, `-scale-bytes=0`),
+  peer-first fetch and GC roots checked by counters and the extender trace. The same test checks the registry: it
   holds every closure at both granularities, and a worker pulls and runs
   both over plain HTTP. `vanilla` and `lrscheduler` join once LRScheduler
   exists (#56).
@@ -370,7 +387,11 @@ an image from its peer while the registry is stopped.
   measured scenarios need closures whose bulk is not part of the node's own
   system.
 - `netcup`: every arm on both runtimes, all scenarios, repeated runs in
-  randomised arm order.
+  randomised arm order. Plus one comparison run: the sharing scenario on
+  containerd, `k3snix` only, with the extender set back to the flag's
+  default (`kubectl -n k3snix patch deploy k3snix-extender` to drop
+  `-scale-bytes=0`, then restore it), as many repetitions as the main runs.
+  It shows how much of `k3snix`'s result depends on the byte scale (#101).
 - `gcp`: as `netcup`, plus a bandwidth sweep (0 to 30 Mbps with `tc`, matching
   the paper's range) on the churn and sharing scenarios.
 

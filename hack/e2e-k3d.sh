@@ -48,8 +48,8 @@
 # whose catalog holds the fixture and the pinned manifests. A pod naming the
 # fixture root must bind to the warm node, the extender's trace must explain
 # why, and with the extender gone a k3snix pod must still be scheduled. The
-# fixture is 150 bytes, so these checks pin the extender to held-share
-# scoring (-scale-bytes=0). Then replicas of one pod show the hot spot: under
+# fixture is 150 bytes, so these checks rely on deploy/30-extender.yaml's
+# held-share scoring (-scale-bytes=0). Then replicas of one pod show the hot spot: under
 # held share they all bind to the warm node, and under the default
 # byte-aware scale the small closure no longer outweighs the spreading
 # plugins. The k3d nodes share one kernel, so the agents report no load
@@ -238,8 +238,7 @@ kubectl -n k3snix create configmap k3snix-scheduler-catalog \
 mkdir "$tmp/deploy"
 cp deploy/*.yaml "$tmp/deploy/"
 sed -i "s#registry.k8s.io/kube-scheduler:v[0-9.]*#$scheduler_image#" "$tmp/deploy/31-scheduler.yaml"
-sed -i 's#^\( *\)- -agent-timeout=500ms$#&\n\1- -scale-bytes=0#' "$tmp/deploy/30-extender.yaml"
-grep -q -- '- -scale-bytes=0' "$tmp/deploy/30-extender.yaml" || fail "could not pin the extender to held-share scoring"
+grep -q -- '- -scale-bytes=0' "$tmp/deploy/30-extender.yaml" || fail "deploy/30-extender.yaml no longer runs held-share scoring"
 if [ "$FALLBACK" = 1 ]; then
   sed -i 's#http://k3snix-origin.k3snix.svc.cluster.local:9877#http://host.k3d.internal:9877#' \
     "$tmp/deploy/10-agent-daemonset.yaml"

@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -187,6 +188,24 @@ class Run(unittest.TestCase):
         c = harness.Cluster(SPEC, kubectl=labelled("k3snix"), node_exec=boom)
         with self.assertRaisesRegex(ValueError, "does not run on a hoststore"):
             harness.run(c, "lrscheduler-p2p", "fine", "churn", 1)
+
+
+class ScaleBytes(unittest.TestCase):
+    def scale(self, args):
+        dep = {"spec": {"template": {"spec": {"containers": [{"args": args}]}}}}
+        return harness.extender_scale_bytes(harness.Cluster(SPEC, kubectl=lambda a, stdin=None: json.dumps(dep)))
+
+    def test_reads_the_deployed_flag_or_the_default(self):
+        self.assertEqual(self.scale(["-listen=:9870", "-scale-bytes=0"]), 0)
+        self.assertEqual(self.scale(["--scale-bytes", "1048576"]), 1048576)
+        self.assertEqual(self.scale(["-listen=:9870", "-scale-bytes-x=5"]), harness.EXTENDER_DEFAULT_SCALE_BYTES)
+        self.assertEqual(self.scale([]), 256 << 20)
+
+    def test_default_matches_the_extender(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "internal", "extender", "extender.go")).read()
+        m = re.search(r"DefaultScaleBytes\s*=\s*(\d+) << (\d+)", src)
+        self.assertIsNotNone(m, "DefaultScaleBytes not found in extender.go")
+        self.assertEqual(harness.EXTENDER_DEFAULT_SCALE_BYTES, int(m[1]) << int(m[2]))
 
 
 class FakeCluster:

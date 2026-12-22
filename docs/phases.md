@@ -79,7 +79,10 @@ weight: it is `-loaded-factor` (0.25) when the node's CPU use is at least
 memory use is reported and traced but not scored. Agents sample CPU and memory use from
 `/proc` and report them in `missing_bytes` replies; a node that reports none
 counts as unloaded. The scale and factor are starting points, to be tuned
-from the Week 5 runs.
+from the Week 5 runs. `deploy/30-extender.yaml` runs `-scale-bytes=0`
+(held share for every closure, #101), so there replicas of a small closure
+are kept off a hot node by the load factor and by the extender's recent
+window (#63), not by the byte scale.
 
 A pod's closure comes from the catalog by its `k3snix.io/root` annotation.
 The k3d smoke checks the placement against the extender's trace, the

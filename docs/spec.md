@@ -97,7 +97,10 @@ score = round(10 × (1 − missing ÷ max(closure, scale)) × load)
 
 - `scale` is `-scale-bytes`, 256 MiB by default. At or above it, the score is
   the held share. Below it, a node loses only the bytes it misses against the
-  scale.
+  scale. `deploy/30-extender.yaml` runs `-scale-bytes=0`, held share for every
+  closure: the flag's default barely separates nodes for closures well under
+  it, which is every bench workload, so the reported runs use held share and
+  one comparison run uses the default (#101).
 - `load` is `-loaded-factor` (0.25) when the node's CPU use is at least
   `-high-cpu` (0.6), or when the spread of CPU use across the candidates is at
   least `-high-spread` (0.16, at most 0.5). Otherwise it is 1. This is
