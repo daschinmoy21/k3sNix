@@ -182,6 +182,10 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 			resp.GCRoot = filepath.Join(s.RootsDir, req.PodUID)
 		}
 	}
+	if errors.Is(err, errRootConflict) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		s.mu.Lock()
 		s.fetchFailures++
