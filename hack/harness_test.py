@@ -92,12 +92,12 @@ TWO = dict(SPEC, nodes=[dict(SPEC["nodes"][0], name="w1"), dict(SPEC["nodes"][0]
 
 
 class Run(unittest.TestCase):
-    def cluster_file(self):
+    def cluster_file(self, spec=SPEC):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "cluster.json")
         with open(path, "w") as fh:
-            json.dump(SPEC, fh)
+            json.dump(spec, fh)
         return path, tmp
 
     def campaign(self, *args):
@@ -122,6 +122,21 @@ class Run(unittest.TestCase):
     def test_each_repetition_has_its_own_seed_shared_by_its_arms(self):
         rc, calls = self.campaign("--scenario", "churn", "--repetitions", "2")
         self.assertEqual({(c[5], c[4]) for c in calls}, {(1, 1001), (2, 1002)})
+
+    def test_campaign_clears_the_limit_even_when_interrupted(self):
+        path, tmp = self.cluster_file(dict(SPEC, shaped_mbps=10))
+        calls, real = [], (harness.run, harness.Cluster.kind, harness._ssh)
+
+        def interrupted(*a, **k):
+            raise KeyboardInterrupt
+        harness.run, harness.Cluster.kind = interrupted, lambda self: "hoststore"
+        harness._ssh = lambda n, cmd: calls.append((n["name"], cmd))
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                harness.main(["campaign", path, "--seed", "1", "--out", tmp, "--scenario", "churn"])
+        finally:
+            harness.run, harness.Cluster.kind, harness._ssh = real
+        self.assertEqual(calls, [("w1", "k3snix-shape off")])
 
     def test_campaign_with_no_runnable_arm_fails(self):
         with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
@@ -187,6 +202,36 @@ class Run(unittest.TestCase):
         c = harness.Cluster(SPEC, kubectl=labelled("k3snix"), node_exec=boom)
         with self.assertRaisesRegex(ValueError, "does not run on a hoststore"):
             harness.run(c, "lrscheduler-p2p", "fine", "churn", 1)
+
+
+class ShapeTest(unittest.TestCase):
+    def cluster(self, shaped, shows):
+        calls = []
+
+        def node_exec(n, cmd):
+            calls.append((n["name"], cmd))
+            return shows.pop(0) if cmd.endswith("show") else ""
+        c = harness.Cluster(dict(SPEC, shaped_mbps=shaped), kubectl=boom, node_exec=node_exec)
+        return c, calls
+
+    def test_every_node_gets_the_limit_and_is_read_back(self):
+        c, calls = self.cluster(2.5, ["2.5\n"] * len(SPEC["nodes"]))
+        harness.shape(c)
+        names = [n["name"] for n in SPEC["nodes"]]
+        self.assertEqual(calls, [x for n in names for x in [(n, "k3snix-shape 2.5"), (n, "k3snix-shape show")]])
+
+    def test_unshaped_clears_a_leftover_limit(self):
+        c, calls = self.cluster(None, ["off"] * len(SPEC["nodes"]))
+        harness.shape(c)
+        self.assertEqual(calls[0][1], "k3snix-shape off")
+
+    def test_a_limit_not_in_force_fails_the_run(self):
+        c, _ = self.cluster(10, ["off"])
+        with self.assertRaisesRegex(RuntimeError, "tc limit is off, want 10"):
+            harness.shape(c)
+        c, _ = self.cluster(None, ["30"])
+        with self.assertRaisesRegex(RuntimeError, "tc limit is 30, want off"):
+            harness.shape(c)
 
 
 class FakeCluster:

@@ -284,6 +284,11 @@ in
           ;
         k3s = config.services.k3s.package;
       })
+      # Sets the tc limit of the bandwidth sweep (#65).
+      (import ./shape.nix {
+        inherit pkgs;
+        iface = cfg.privateInterface;
+      })
     ];
 
     # Host-store arms: the agent registers fetched paths through the nix

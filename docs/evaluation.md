@@ -290,7 +290,7 @@ between nodes, runtime, arm, image granularity, scenario, and the git commit.
 Each run writes one result file in the schema `hack/results.py` documents and
 checks (`k3snix-result/1`). The file holds the run's metadata, including its
 B number, workload set, store state, the `tc` limit between nodes (null when
-unshaped) and trace settings (the gap for a trace of several pods, the
+unshaped; see below) and trace settings (the gap for a trace of several pods, the
 replicas for a burst; null otherwise), one record per pod and the cluster
 metrics; a value the run could not measure is null. A pod's `bytes_origin`
 and `bytes_peer` are bytes on the network, gzip layers or NARs as sent, so
@@ -382,6 +382,21 @@ an image from its peer while the registry is stopped.
   randomised arm order.
 - `gcp`: as `netcup`, plus a bandwidth sweep (0 to 30 Mbps with `tc`, matching
   the paper's range) on the churn and sharing scenarios.
+
+  The sweep sets `shaped_mbps` in the cluster file, one value per campaign
+  (#65). Before every run, after the store state is seeded, `hack/harness.py`
+  runs `k3snix-shape` (`nix/shape.nix`) on every node: a `tc` token bucket
+  on the private interface's egress at that rate, so every link between two
+  nodes (peers, origin, registry, pod traffic) is held to it both ways. It
+  reads the limit back from every node and stops if one differs, and with
+  `shaped_mbps` null it removes any limit left over, so a result never
+  records a limit that was not in force. A limit must be above 0, since
+  0 Mbit/s carries nothing: the sweep's low end is its smallest positive
+  rate. A campaign removes the limit when it ends; a single `run` leaves it.
+  The limit is on the whole private interface, so the k3s control plane,
+  the kubelet and the harness's polling share the shaped link. At the low
+  end of the sweep this can stretch timings beyond the workload's own
+  transfers, and low-bandwidth results should be read with that in mind.
 
 The report presents crossover charts explained by byte counters, not a single
 speedup figure.
