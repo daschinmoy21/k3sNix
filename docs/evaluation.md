@@ -383,7 +383,11 @@ an image from its peer while the registry is stopped.
   `shaped_mbps` null it removes any limit left over, so a result never
   records a limit that was not in force. A limit must be above 0, since
   0 Mbit/s carries nothing: the sweep's low end is its smallest positive
-  rate.
+  rate. A campaign removes the limit when it ends; a single `run` leaves it.
+  The limit is on the whole private interface, so the k3s control plane,
+  the kubelet and the harness's polling share the shaped link. At the low
+  end of the sweep this can stretch timings beyond the workload's own
+  transfers, and low-bandwidth results should be read with that in mind.
 
 The report presents crossover charts explained by byte counters, not a single
 speedup figure.

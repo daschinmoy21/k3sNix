@@ -92,12 +92,12 @@ TWO = dict(SPEC, nodes=[dict(SPEC["nodes"][0], name="w1"), dict(SPEC["nodes"][0]
 
 
 class Run(unittest.TestCase):
-    def cluster_file(self):
+    def cluster_file(self, spec=SPEC):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         path = os.path.join(tmp, "cluster.json")
         with open(path, "w") as fh:
-            json.dump(SPEC, fh)
+            json.dump(spec, fh)
         return path, tmp
 
     def campaign(self, *args):
@@ -122,6 +122,21 @@ class Run(unittest.TestCase):
     def test_each_repetition_has_its_own_seed_shared_by_its_arms(self):
         rc, calls = self.campaign("--scenario", "churn", "--repetitions", "2")
         self.assertEqual({(c[5], c[4]) for c in calls}, {(1, 1001), (2, 1002)})
+
+    def test_campaign_clears_the_limit_even_when_interrupted(self):
+        path, tmp = self.cluster_file(dict(SPEC, shaped_mbps=10))
+        calls, real = [], (harness.run, harness.Cluster.kind, harness._ssh)
+
+        def interrupted(*a, **k):
+            raise KeyboardInterrupt
+        harness.run, harness.Cluster.kind = interrupted, lambda self: "hoststore"
+        harness._ssh = lambda n, cmd: calls.append((n["name"], cmd))
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                harness.main(["campaign", path, "--seed", "1", "--out", tmp, "--scenario", "churn"])
+        finally:
+            harness.run, harness.Cluster.kind, harness._ssh = real
+        self.assertEqual(calls, [("w1", "k3snix-shape off")])
 
     def test_campaign_with_no_runnable_arm_fails(self):
         with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):

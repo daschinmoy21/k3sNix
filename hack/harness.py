@@ -330,6 +330,18 @@ def shape(cluster):
             raise RuntimeError(f"{n['name']}: tc limit is {got}, want {arg}")
 
 
+def unshape(cluster):
+    """Clear every node's tc limit; returns how many nodes it failed on."""
+    failed = 0
+    for n in cluster.spec["nodes"]:
+        try:
+            cluster.node_exec(n, "k3snix-shape off")
+        except Exception as e:  # one unreachable node must not leave the rest shaped
+            failed += 1
+            print(f"FAILED to clear the tc limit on {n['name']}: {e}", file=sys.stderr, flush=True)
+    return failed
+
+
 def seed_state(cluster, arm, granularity, scenario, state, seed, run_id):
     """Put the cluster in the scenario's starting state; returns the seeded
     worker, or None."""
@@ -482,14 +494,18 @@ def main(argv=None):
     if not runs:
         p.error(f"no --arm runs on this {kind} cluster on {cluster.spec['runtime']}")
     failed = 0
-    for arm, g, scenario, rep in runs:
-        state = a.store_state if scenario == "burst" else None
-        try:
-            print(run(cluster, arm, g, scenario, a.seed * 1000 + rep, rep, state, a.gap, a.replicas,
-                      a.out, a.timeout), flush=True)
-        except Exception as e:  # one failed run does not stop the campaign
-            failed += 1
-            print(f"FAILED {arm} {g} {scenario} r{rep}: {e}", file=sys.stderr, flush=True)
+    try:
+        for arm, g, scenario, rep in runs:
+            state = a.store_state if scenario == "burst" else None
+            try:
+                print(run(cluster, arm, g, scenario, a.seed * 1000 + rep, rep, state, a.gap, a.replicas,
+                          a.out, a.timeout), flush=True)
+            except Exception as e:  # one failed run does not stop the campaign
+                failed += 1
+                print(f"FAILED {arm} {g} {scenario} r{rep}: {e}", file=sys.stderr, flush=True)
+    finally:
+        if cluster.spec["shaped_mbps"] is not None:
+            failed += unshape(cluster)
     return 1 if failed else 0
 
 
