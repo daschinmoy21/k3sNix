@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -679,8 +680,9 @@ func getSmall(ctx context.Context, url string) ([]byte, error) {
 	return body, nil
 }
 
-// peerURLs returns the peer caches to try, in order: the static -peers list,
-// then every address -peers-dns resolves to except this node's own.
+// peerURLs returns the peer caches to try, in order: the static -peers list
+// as given, then every address -peers-dns resolves to except this node's
+// own, shuffled. It is called once per fetch.
 func (s *Server) peerURLs() []string {
 	out := append([]string(nil), s.Peers...)
 	if s.PeersDNS == "" {
@@ -691,18 +693,24 @@ func (s *Server) peerURLs() []string {
 		s.logError("peers", s.PeersDNS, err)
 		return out
 	}
-	local := localAddrs()
-	sort.Strings(addrs)
 	port := s.PeerPort
 	if port == 0 {
 		port = 9860
 	}
+	return append(out, dnsPeers(addrs, localAddrs(), port)...)
+}
+
+// dnsPeers turns resolved addresses into peer URLs in a random order, so
+// that when several nodes hold a path, fetches across the cluster spread
+// over them instead of all asking the same one first (#100).
+func dnsPeers(addrs []string, local map[string]bool, port int) []string {
+	var out []string
 	for _, a := range addrs {
-		if local[a] {
-			continue
+		if !local[a] {
+			out = append(out, "http://"+net.JoinHostPort(a, strconv.Itoa(port)))
 		}
-		out = append(out, "http://"+net.JoinHostPort(a, strconv.Itoa(port)))
 	}
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out
 }
 

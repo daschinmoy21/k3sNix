@@ -310,7 +310,9 @@ pkgs.testers.runNixOSTest {
 
     cold = next(w for w in workers if w not in (warm, pod_node("hello-k3snix")))
     with subtest("default-hoststore arm: a cold worker fetches from its peer first"):
-        served = metric(warm, "k3snix_nar_bytes_served")
+        # Peers are tried in a random order (#100), so any worker that holds
+        # hello (warm, and hello-k3snix's node) may serve it.
+        served = {w: metric(w, "k3snix_nar_bytes_served") for w in workers if w != cold}
         run_pod("hello-default", hello_root, ["$(ROOT)/bin/hello"], "default-scheduler", node=cold)
         wait_phase("hello-default")
         assert kubectl("logs hello-default -c app").strip() == "Hello, world!"
@@ -318,7 +320,7 @@ pkgs.testers.runNixOSTest {
         print(json.dumps({k: v for k, v in r.items() if k != "fetched"}))
         assert r["fetched_bytes"] > 0 and r["peer_bytes"] == r["fetched_bytes"] and r["origin_bytes"] == 0, r
         assert metric(cold, "k3snix_fetch_peer_bytes") == r["peer_bytes"]
-        assert metric(warm, "k3snix_nar_bytes_served") - served >= r["peer_bytes"]
+        assert sum(metric(w, "k3snix_nar_bytes_served") - n for w, n in served.items()) >= r["peer_bytes"], served
         workers[cold].succeed(f"nix-store --verify-path {hello_root}")
 
     with subtest("coreutils runs under both arms from a read-only store"):
