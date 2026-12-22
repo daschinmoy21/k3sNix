@@ -691,13 +691,15 @@ EOF
 }
 
 replicas=6
-extender_live
+# Burst damping off (-recent-window=0): this step shows what held-share
+# scoring alone does; the cluster VM test checks the damping (#63).
+extender_args '. + ["-recent-window=0"]'
 held=$(replica_nodes "$replicas")
 [ "$(grep -cx "$warm_node" <<<"$held")" = "$replicas" ] ||
   fail "under held-share scoring the replicas did not all bind to $warm_node: $(sort <<<"$held" | uniq -c | xargs)"
-echo "  held share (-scale-bytes=0): all $replicas replicas on $warm_node"
+echo "  held share (-scale-bytes=0, -recent-window=0): all $replicas replicas on $warm_node"
 
-extender_args 'map(select(. != "-scale-bytes=0"))'
+extender_args 'map(select(. != "-scale-bytes=0" and . != "-recent-window=0"))'
 spread=$(replica_nodes "$replicas")
 on_warm=$(grep -cx "$warm_node" <<<"$spread" || true)
 nodes=$(sort -u <<<"$spread" | wc -l)

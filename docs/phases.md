@@ -79,7 +79,10 @@ weight: it is `-loaded-factor` (0.25) when the node's CPU use is at least
 memory use is reported and traced but not scored. Agents sample CPU and memory use from
 `/proc` and report them in `missing_bytes` replies; a node that reports none
 counts as unloaded. The scale and factor are starting points, to be tuned
-from the Week 5 runs.
+from the Week 5 runs. A burst arrives before any CPU sample rises, so the
+load factor alone let six replicas pile onto the warm node in the VM
+cluster; a node ranked top for a closure in the last `-recent-window` (10 s)
+now scores as cold for it, and the trace marks it `recent` (#63).
 
 A pod's closure comes from the catalog by its `k3snix.io/root` annotation.
 The k3d smoke checks the placement against the extender's trace, the
@@ -182,7 +185,8 @@ Exit criteria for boxes 5 and 6, which close Phase 2:
 
 - [ ] Every backend produces a results-table row from one command on a pinned
       cluster
-- [ ] All correctness gates of spec.md section 7 pass
+- [x] All correctness gates of spec.md section 7 pass (record in
+      [evaluation.md](./evaluation.md#correctness-gates), #63)
 - [ ] The report contains crossover charts explained from byte counters rather
       than a single speedup percentage
 

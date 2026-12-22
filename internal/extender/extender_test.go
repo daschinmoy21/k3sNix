@@ -79,6 +79,8 @@ func newExtender(t *testing.T, catalog string) (*Server, *bytes.Buffer) {
 	// The fixture closure is 1000 bytes: score by held share unless a test
 	// is about the byte-aware scale.
 	s.ScaleBytes = 0
+	// Tests score one closure many times; burst spreading has its own.
+	s.RecentWindow = 0
 	var logs bytes.Buffer
 	s.Log = log.New(&logs, "", 0)
 	return s, &logs
@@ -414,5 +416,52 @@ func TestSkippedCycleTraceHasNoLoadFactor(t *testing.T) {
 	prioritize(t, s, Args{Pod: podJSON(nil), NodeNames: &names})
 	if strings.Contains(logs.String(), "load_factor") {
 		t.Fatalf("skipped trace has a load factor: %s", logs)
+	}
+}
+
+// Gate 9: replicas of one closure in a burst do not all score the warm node
+// top; after the window it attracts again.
+func TestBurstSpreadsOffTheWarmNode(t *testing.T) {
+	cat := catalogDir(t)
+	warm := startAgent(t, cat, fixturePaths()...)
+	cold := startAgent(t, cat)
+	s, logs := newExtender(t, cat)
+	s.RecentWindow = 10 * time.Second
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	names := []string{warm, cold}
+	replica := func(uid string) Args {
+		p := podJSON(map[string]string{RootAnnotation: root})
+		p.Metadata.UID = uid
+		return Args{Pod: p, NodeNames: &names}
+	}
+	pod := replica("uid-1")
+
+	if got := prioritize(t, s, pod); got[warm] != 10 || got[cold] != 0 {
+		t.Fatalf("first pod: scores %v, want the warm node 10", got)
+	}
+	// The same pod retried, say after a failed bind, is not damped by itself.
+	if got := prioritize(t, s, pod); got[warm] != 10 {
+		t.Fatalf("retried pod: scores %v, want the warm node 10", got)
+	}
+	now = now.Add(9 * time.Second)
+	pod = replica("uid-2")
+	if got := prioritize(t, s, pod); got[warm] != 0 || got[cold] != 0 {
+		t.Fatalf("second pod: scores %v, want the warm node scored as cold", got)
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	var tr Trace
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(lines[len(lines)-1], "prioritize ")), &tr); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range tr.Nodes {
+		if n.Recent != (n.Node == warm) {
+			t.Errorf("trace node %s recent=%v", n.Node, n.Recent)
+		}
+	}
+	// The damped cycle did not extend the window.
+	now = now.Add(time.Second)
+	if got := prioritize(t, s, pod); got[warm] != 10 {
+		t.Fatalf("after the window: scores %v, want the warm node 10 again", got)
 	}
 }
