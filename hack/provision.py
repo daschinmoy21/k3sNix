@@ -39,6 +39,7 @@ Standard library only; run it with python3 -I from `nix develop`.
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -127,7 +128,40 @@ def finish(cluster):
     return cluster
 
 
+# The default VPC's internal range (auto mode) and what the nodes need open
+# in it: nix/node.nix's private ports and iperf3 for measure.
+GCP_INTERNAL = "10.128.0.0/9"
+GCP_PRIVATE_PORTS = [("tcp", 6443), ("tcp", 10250), ("tcp", 9860), ("tcp", 5000), ("tcp", 5001),
+                     ("tcp", 5201), ("udp", 8472)]
+
+
+def firewall_gaps(rules):
+    """What the default VPC's ingress rules leave closed: SSH from anywhere
+    and the nodes' private ports from the internal range."""
+    def opens(proto, port, src):
+        for r in rules:
+            if r.get("disabled") or r.get("direction", "INGRESS") != "INGRESS":
+                continue
+            if not any(ipaddress.ip_network(s).supernet_of(ipaddress.ip_network(src)) for s in r.get("sourceRanges", [])):
+                continue
+            for x in r.get("allowed", []):
+                ranges = [p.partition("-") for p in x.get("ports", ["0-65535"])]
+                if x["IPProtocol"] in ("all", proto) and any(int(lo) <= port <= int(hi or lo) for lo, _, hi in ranges):
+                    return True
+        return False
+    gaps = [] if opens("tcp", 22, "0.0.0.0/0") else ["tcp:22 from 0.0.0.0/0"]
+    return gaps + [f"{p}:{n} from {GCP_INTERNAL}" for p, n in GCP_PRIVATE_PORTS if not opens(p, n, GCP_INTERNAL)]
+
+
 def gcp_create(a):
+    # Checked before anything is billed: a project without the default
+    # VPC's rules makes VMs that never join.
+    rules = json.loads(run(["gcloud", "compute", "firewall-rules", "list", f"--project={a.project}",
+                            "--filter=network~/networks/default$", "--format=json"]))
+    gaps = firewall_gaps(rules)
+    if gaps:
+        raise SystemExit(f"the default VPC of {a.project} does not open {', '.join(gaps)}; "
+                         "add ingress rules for them (default-allow-internal and default-allow-ssh do)")
     c = new_cluster(a.name, "gcp", a.ssh_key, a.arm, a.runtime)
     names = [f"{a.name}-server"] + [f"{a.name}-w{i}" for i in range(1, a.workers + 1)]
     # Debian's guest agent makes this user, with sudo, for nixos-anywhere.
@@ -227,6 +261,10 @@ def install(a):
         secret(os.path.join(extra, "etc/ssh/ssh_host_ed25519_key"), secret(host_key, ""))
         with open(host_key + ".pub") as fh:
             known.append(f"{n['public_ip']} {' '.join(fh.read().split()[:2])}\n")
+        # tar copies these directories' modes onto the node, "." onto /:
+        # never let a strict local umask make /, /etc or /var private.
+        for root, _, _ in os.walk(extra):
+            os.chmod(root, 0o755)
     with open(os.path.join(d, "known_hosts"), "w") as fh:
         fh.writelines(known)
     for n in c["nodes"]:

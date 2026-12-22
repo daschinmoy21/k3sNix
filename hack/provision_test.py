@@ -28,17 +28,30 @@ def read(path):
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleOnlyKeyForTheTests test"
 
 
+
+# The rules GCP makes with an auto-mode default VPC.
+DEFAULT_VPC_RULES = [
+    {"name": "default-allow-internal", "direction": "INGRESS", "sourceRanges": ["10.128.0.0/9"],
+     "allowed": [{"IPProtocol": "tcp", "ports": ["0-65535"]}, {"IPProtocol": "udp", "ports": ["0-65535"]},
+                 {"IPProtocol": "icmp"}]},
+    {"name": "default-allow-ssh", "direction": "INGRESS", "sourceRanges": ["0.0.0.0/0"],
+     "allowed": [{"IPProtocol": "tcp", "ports": ["22"]}]},
+]
+
 class Fake:
     """Records commands; answers like the tools and the nodes."""
 
     def __init__(self, fail_create=False):
         self.calls, self.fail_create, self.vms = [], fail_create, []
+        self.rules = DEFAULT_VPC_RULES
 
     def __call__(self, args, input=None, env=None, stream=False):
         self.calls.append((args, env))
         cmd = args[0]
         if cmd == "nix":
             return "/nix/store/" + "c" * 32 + "-closure-manifests-bench\n"
+        if cmd == "gcloud" and args[2:4] == ["firewall-rules", "list"]:
+            return json.dumps(self.rules)
         if cmd == "gcloud" and args[2:4] == ["instances", "create"]:
             names = [a for a in args[4:] if not a.startswith("--")]
             if self.fail_create:  # quota ran out after two VMs
@@ -106,7 +119,8 @@ class Provision(unittest.TestCase):
 
     def test_gcp_create_makes_standard_n2_vms_in_one_zone(self):
         self.main("gcp-create", "g", "--project", "p", "--zone", "europe-west3-a", "--ssh-key", self.key)
-        create = self.commands("gcloud")[0]
+        rules, create = self.commands("gcloud")[:2]
+        self.assertEqual(rules[2:5], ["firewall-rules", "list", "--project=p"])
         self.assertIn("--provisioning-model=STANDARD", create)
         self.assertIn("--machine-type=n2-standard-4", create)
         self.assertIn("--zone=europe-west3-a", create)
@@ -141,8 +155,14 @@ class Provision(unittest.TestCase):
     def test_install_keeps_secrets_out_of_the_flake_and_pins_host_keys(self):
         self.main("netcup-init", "n", "--server", "s=198.51.100.1", "--worker", "a=198.51.100.2",
                   "--worker", "b=198.51.100.3", "--worker", "c=198.51.100.4", "--ssh-key", self.key)
-        self.main("install", "n")
+        old = os.umask(0o077)  # a strict umask must not reach the node's /
+        try:
+            self.main("install", "n")
+        finally:
+            os.umask(old)
         d = provision.cluster_dir("n")
+        for root, _, _ in os.walk(os.path.join(d, "extra", "a")):
+            self.assertEqual(stat.S_IMODE(os.stat(root).st_mode), 0o755, root)
         # The flake directory is copied into the store: nothing secret in it.
         self.assertEqual(sorted(os.listdir(os.path.join(d, "flake"))), ["cluster.json", "flake.nix"])
         flake = read(os.path.join(d, "flake", "flake.nix"))
@@ -183,6 +203,24 @@ class Provision(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", rebuilds[0][1]["NIX_SSHOPTS"])
         self.assertTrue(any("k3snix.io/arm=vanilla" in a[-1] for a in self.commands("ssh")))
         self.assertEqual(self.cluster("g")["arm"], "vanilla")
+
+    def test_gcp_create_refuses_a_vpc_without_the_rules_before_making_vms(self):
+        self.fake.rules = [r for r in DEFAULT_VPC_RULES if r["name"] != "default-allow-internal"]
+        with self.assertRaisesRegex(SystemExit, "udp:8472 from 10.128.0.0/9"):
+            self.main("gcp-create", "g", "--project", "p", "--zone", "europe-west3-a", "--ssh-key", self.key)
+        self.assertEqual(self.commands("gcloud")[-1][2:4], ["firewall-rules", "list"])
+        self.assertFalse(os.path.exists(provision.cluster_dir("g")))
+
+    def test_firewall_gaps(self):
+        self.assertEqual(provision.firewall_gaps(DEFAULT_VPC_RULES), [])
+        # One "all" rule from a wider range covers everything; a disabled one nothing.
+        wide = [{"sourceRanges": ["0.0.0.0/0"], "allowed": [{"IPProtocol": "all"}]}]
+        self.assertEqual(provision.firewall_gaps(wide), [])
+        self.assertEqual(len(provision.firewall_gaps([dict(wide[0], disabled=True)])), 8)
+        narrow = [DEFAULT_VPC_RULES[1], dict(DEFAULT_VPC_RULES[0], allowed=[{"IPProtocol": "tcp", "ports": ["6443", "9000-9999"]}])]
+        self.assertEqual(provision.firewall_gaps(narrow),
+                         [f"{p}:{n} from 10.128.0.0/9" for p, n in
+                          [("tcp", 10250), ("tcp", 5000), ("tcp", 5001), ("tcp", 5201), ("udp", 8472)]])
 
     def test_gcp_delete_deletes_every_vm(self):
         self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
