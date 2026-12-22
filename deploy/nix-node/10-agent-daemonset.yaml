@@ -59,6 +59,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # -pod-uid: roots are only removed while -kubelet-pods-dir holds
+            # this pod's own directory, proof that it is the live one (#99).
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             # As in deploy/10-agent-daemonset.yaml: with no CPU limit Go runs
             # one scheduler thread, each with its own allocation cache, per
             # node core. The agent waits on the network, the disk and nix

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -130,6 +131,49 @@ func TestReconcileNeedsPodsDir(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(n.RootsDir, uidA)); err != nil {
 		t.Fatal("root removed")
+	}
+}
+
+// #99: a pods dir that exists but is not the kubelet's live one (it lacks
+// the agent's own pod) must not make every pod look deleted.
+func TestReconcileNeedsItsOwnPodInPodsDir(t *testing.T) {
+	n := newServer(t, t.TempDir())
+	n.RootsDir = t.TempDir()
+	n.PodsDir = t.TempDir()
+	n.SelfPodUID = uidB
+	if err := os.Symlink("/nix/store/x", filepath.Join(n.RootsDir, uidA)); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := n.Reconcile(); err == nil || removed != 0 {
+		t.Fatalf("Reconcile = %d, %v; want an error and no removal", removed, err)
+	}
+	if _, err := os.Lstat(filepath.Join(n.RootsDir, uidA)); err != nil {
+		t.Fatal("root removed while the pods dir was not the live one")
+	}
+	// The agent's own pod is there: the dir is live, and pod A is gone.
+	mustDir(t, filepath.Join(n.PodsDir, uidB))
+	if removed, err := n.Reconcile(); err != nil || removed != 1 {
+		t.Fatalf("Reconcile = %d, %v; want pod A's root removed", removed, err)
+	}
+}
+
+func TestRunReconcilerLogsAFailureOnce(t *testing.T) {
+	n := newServer(t, t.TempDir())
+	n.RootsDir = t.TempDir()
+	n.PodsDir = t.TempDir()
+	n.SelfPodUID = uidB
+	var buf bytes.Buffer
+	n.Log = log.New(&buf, "", 0)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		n.RunReconciler(time.Millisecond, stop)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	<-done
+	if got := strings.Count(buf.String(), "removing no root"); got != 1 {
+		t.Fatalf("failure logged %d times, want once: %q", got, buf.String())
 	}
 }
 

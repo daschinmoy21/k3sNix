@@ -130,6 +130,10 @@ type Server struct {
 	// whose pod has no directory there is removed by Reconcile.
 	RootsDir string
 	PodsDir  string
+	// SelfPodUID is the agent's own pod UID (downward API). When set,
+	// Reconcile removes nothing unless PodsDir holds it: proof that PodsDir
+	// is the kubelet's live pod directory, not a stale or wrong one (#99).
+	SelfPodUID string
 
 	// gcMu keeps /v1/gc from removing paths while a fetch has listed the
 	// store but not yet rooted its closure.
