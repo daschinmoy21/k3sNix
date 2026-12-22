@@ -12,6 +12,7 @@ let
   sample = provider: arm: runtime: {
     name = "${provider}-test";
     inherit provider arm runtime;
+    workloads = "bench";
     ssh_keys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleOnlyKeyForTheCheck test" ];
     nodes =
       lib.imap0
@@ -54,6 +55,7 @@ let
           expect = cond: msg: if cond then true else throw "${cluster.name}/${name}: ${msg}";
           ok = lib.all (x: x) [
             (expect (c.networking.hostName == name) "hostname is not the node name")
+            (expect (c.k3snix.node.workloads == cluster.workloads) "registry images are not the cluster file's workloads")
             (expect (c.k3snix.node.privateInterface == iface) "private interface is not ${iface}")
             (expect (lib.hasInfix "--node-ip=${n.private_ip}" exec) "node IP is not the private address")
             (expect (lib.hasInfix "--flannel-iface=${iface}" exec) "flannel is not on ${iface}")

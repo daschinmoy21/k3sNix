@@ -39,7 +39,7 @@ lib.listToAttrs (
           };
           k3snix.node = {
             enable = true;
-            inherit (cluster) arm runtime;
+            inherit (cluster) arm runtime workloads;
             role = if n.worker then "agent" else "server";
             nodeIP = n.private_ip;
             serverAddr = lib.optionalString n.worker "https://${server.private_ip}:6443";
