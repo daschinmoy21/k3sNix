@@ -54,6 +54,7 @@ import json
 import os
 import queue
 import random
+import re
 import shlex
 import subprocess
 import sys
@@ -74,7 +75,9 @@ SCHEDULER = {"k3snix": "k3snix", "default-hoststore": "default-scheduler",
 ARMS_ON = {"hoststore": set(SCHEDULER) - {P2P}, "oci": {"vanilla", "lrscheduler"}, "p2p": {P2P}}
 LABEL = "k3snix.io/bench"
 POLL_S = 0.25
-RECENT_WINDOW_S = 10  # the extender's -recent-window (deploy/30-extender.yaml leaves the default)
+# internal/extender DefaultRecentWindow: the extender's -recent-window when
+# its deployment does not set it.
+EXTENDER_DEFAULT_RECENT_WINDOW_S = 10
 IMAGE_SYNC_S = 120  # the kubelet lists images every ~30 s and writes them within ~10 s
 
 
@@ -316,7 +319,33 @@ def reset(cluster, kind):
     cluster.kubectl(["-n", "k3snix", "rollout", "status", "ds/k3snix-agent", "--timeout=300s"])
     # The extender scores a node it ranked top for a closure as cold for
     # -recent-window; outwait it, so no mark from the last run damps this one.
-    time.sleep(RECENT_WINDOW_S)
+    window = extender_arg(cluster, "recent-window")
+    time.sleep(EXTENDER_DEFAULT_RECENT_WINDOW_S if window is None else go_duration_s(window))
+
+
+def extender_arg(cluster, flag):
+    """The value the deployed k3snix extender gets for -flag, or None when
+    its deployment leaves the flag at its default."""
+    dep = json.loads(cluster.kubectl(["-n", "k3snix", "get", "deploy", "k3snix-extender", "-o", "json"]))
+    args = dep["spec"]["template"]["spec"]["containers"][0].get("args", [])
+    for i, a in enumerate(args):
+        name, eq, value = a.lstrip("-").partition("=")
+        if a.startswith("-") and name == flag:
+            return value if eq else args[i + 1]
+    return None
+
+
+GO_UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+
+
+def go_duration_s(s):
+    """Seconds in a Go flag.Duration value such as 10s, 1m30s or 0."""
+    if s == "0":
+        return 0.0
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", s)
+    if not parts or "".join(n + u for n, u in parts) != s:
+        raise ValueError(f"not a Go duration: {s!r}")
+    return sum(float(n) * GO_UNITS[u] for n, u in parts)
 
 
 def seed_state(cluster, arm, granularity, scenario, state, seed, run_id):

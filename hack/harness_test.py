@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -187,6 +188,32 @@ class Run(unittest.TestCase):
         c = harness.Cluster(SPEC, kubectl=labelled("k3snix"), node_exec=boom)
         with self.assertRaisesRegex(ValueError, "does not run on a hoststore"):
             harness.run(c, "lrscheduler-p2p", "fine", "churn", 1)
+
+
+class ExtenderArgs(unittest.TestCase):
+    def cluster(self, args):
+        dep = {"spec": {"template": {"spec": {"containers": [{"args": args}]}}}}
+        return harness.Cluster(SPEC, kubectl=lambda a, stdin=None: json.dumps(dep))
+
+    def test_reads_the_deployed_flag(self):
+        c = self.cluster(["-listen=:9870", "-recent-window=30s", "--agent-timeout", "500ms"])
+        self.assertEqual(harness.extender_arg(c, "recent-window"), "30s")
+        self.assertEqual(harness.extender_arg(c, "agent-timeout"), "500ms")
+        self.assertIsNone(harness.extender_arg(c, "recent"))
+        self.assertIsNone(harness.extender_arg(self.cluster([]), "recent-window"))
+
+    def test_go_durations(self):
+        for s, want in [("0", 0), ("10s", 10), ("500ms", 0.5), ("1m30s", 90), ("1.5h", 5400)]:
+            self.assertAlmostEqual(harness.go_duration_s(s), want, msg=s)
+        for bad in ["10", "s", "10x", "10s ", ""]:
+            with self.assertRaises(ValueError, msg=bad):
+                harness.go_duration_s(bad)
+
+    def test_default_matches_the_extender(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "internal", "extender", "extender.go")).read()
+        m = re.search(r"DefaultRecentWindow\s*=\s*(\d+) \* time\.Second", src)
+        self.assertIsNotNone(m, "DefaultRecentWindow not found in extender.go")
+        self.assertEqual(harness.EXTENDER_DEFAULT_RECENT_WINDOW_S, int(m[1]))
 
 
 class FakeCluster:

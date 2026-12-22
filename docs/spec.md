@@ -109,7 +109,12 @@ score = round(10 × (1 − missing ÷ max(closure, scale)) × load)
 - A node the extender ranked top for a closure in the last `-recent-window`
   (10 s) scores as cold for that closure, so a burst's later replicas are left
   to the balance plugins. The load factor alone cannot do this: a burst lands
-  before any CPU sample rises (#63).
+  before any CPU sample rises (#63). The trade-off: within the window a later
+  replica goes where the balance plugins send it, usually a node that fetches
+  the whole closure, which costs most for a large closure. The extender sees
+  scores, not bindings, so it marks every node tied for the top score,
+  including any the scheduler then passes over; such a node is damped for at
+  most one window without having received a pod.
 - If an agent times out, errors or sends an unusable reply, its node scores as
   cold. If the extender itself fails, default scheduling decides.
 - The scale and factors are starting points, tuned from the §6 runs and then
