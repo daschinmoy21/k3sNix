@@ -9,6 +9,12 @@ spec:
   selector:
     matchLabels:
       app: k3snix-agent
+  # No surge: the agent's startup cleanup of unfinished restores needs no two agents on one node's store.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   template:
     metadata:
       labels:

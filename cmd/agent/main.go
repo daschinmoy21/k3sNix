@@ -93,7 +93,16 @@ func main() {
 	switch *material {
 	case "":
 	case "dir":
-		s.Materializer = agent.DirMaterializer{Dir: *store}
+		d := agent.DirMaterializer{Dir: *store}
+		stale, err := d.RemoveStale()
+		if len(stale) > 0 {
+			log.Printf("removed %d restores an earlier agent left unfinished: %v", len(stale), stale)
+		}
+		if err != nil {
+			// A leftover only wastes disk; not starting would be worse.
+			log.Printf("warning: remove stale restores: %v", err)
+		}
+		s.Materializer = d
 	case "nix":
 		s.Materializer = agent.NixMaterializer{StoreDir: s.NixStoreDir}
 	default:

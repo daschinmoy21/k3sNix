@@ -625,3 +625,46 @@ func TestDNSPeersAreShuffledAndSkipThisNode(t *testing.T) {
 		}
 	}
 }
+
+// #98: an agent killed mid-restore leaves a .k3snix-tmp-* tree, read-only
+// like a finished one. RemoveStale deletes it and nothing else.
+func TestRemoveStaleRestores(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, dirTmpPrefix+"x1y2-"+fAppName)
+	mustDir(t, filepath.Join(stale, "bin"))
+	mustFile(t, filepath.Join(stale, "bin", "app"), []byte("half"))
+	for _, p := range []string{filepath.Join(stale, "bin"), stale} {
+		if err := os.Chmod(p, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustDir(t, filepath.Join(dir, fLibName))
+	got, err := DirMaterializer{Dir: dir}.RemoveStale()
+	if err != nil || len(got) != 1 || got[0] != stale {
+		t.Fatalf("RemoveStale = %v, %v; want [%s]", got, err, stale)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale restore still there: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, fLibName)); err != nil {
+		t.Fatalf("store path removed: %v", err)
+	}
+}
+
+// A tree that cannot be deleted is reported as an error, not as removed.
+func TestRemoveStaleReportsFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	stale := filepath.Join(dir, dirTmpPrefix+"x1y2-"+fAppName)
+	mustDir(t, stale)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	got, err := DirMaterializer{Dir: dir}.RemoveStale()
+	if len(got) != 0 || err == nil || !strings.Contains(err.Error(), stale) {
+		t.Fatalf("RemoveStale = %v, %v; want nothing removed and an error naming %s", got, err, stale)
+	}
+}

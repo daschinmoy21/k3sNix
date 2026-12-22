@@ -25,12 +25,36 @@ type DirMaterializer struct {
 	Dir string
 }
 
+// dirTmpPrefix names a restore in progress. The dot keeps it out of the
+// inventory and /v1/gc.
+const dirTmpPrefix = ".k3snix-tmp-"
+
+// RemoveStale deletes the restore trees an agent killed mid-restore left in
+// the store (#98). Call it before serving, when no restore can be running.
+// It returns the trees actually removed, and an error for any it could not.
+func (d DirMaterializer) RemoveStale() ([]string, error) {
+	stale, err := filepath.Glob(filepath.Join(d.Dir, dirTmpPrefix+"*"))
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	var errs []error
+	for _, p := range stale {
+		if err := removeTree(p); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed = append(removed, p)
+	}
+	return removed, errors.Join(errs...)
+}
+
 func (d DirMaterializer) Materialize(p closure.Path, f *os.File, _ map[string]closure.Path) error {
 	final := filepath.Join(d.Dir, filepath.Base(p.Path))
 	if _, err := os.Lstat(final); err == nil {
 		return nil // installed meanwhile, by another request or nix
 	}
-	tmp := filepath.Join(d.Dir, ".k3snix-tmp-"+randomSuffix()+"-"+filepath.Base(p.Path))
+	tmp := filepath.Join(d.Dir, dirTmpPrefix+randomSuffix()+"-"+filepath.Base(p.Path))
 	if err := nar.Restore(f, tmp); err != nil {
 		removeTree(tmp)
 		return err
@@ -226,12 +250,12 @@ func randomSuffix() string {
 }
 
 // removeTree removes a partly restored path whose files are read-only.
-func removeTree(dir string) {
+func removeTree(dir string) error {
 	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
 			os.Chmod(p, 0o755)
 		}
 		return nil
 	})
-	os.RemoveAll(dir)
+	return os.RemoveAll(dir)
 }
