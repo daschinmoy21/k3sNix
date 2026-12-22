@@ -775,10 +775,9 @@ func gzipDump(nar *os.File, res dumpResult) (dumpResult, error) {
 }
 
 // references returns the sorted basenames a store path refers to: from the
-// catalog when the path appears there, else from nix-store, else nothing.
-// references names path's references. For a path the catalog does not
-// describe it asks nix-store, and a failed query is an error: an empty list
-// would make a client register the path without its dependencies (#95).
+// catalog when the path appears there, else from nix-store. A failed query is
+// an error: an empty list would make a client register the path without its
+// dependencies (#95).
 func (s *Server) references(path string) ([]string, error) {
 	var refs []string
 	if p, ok := s.catalogPath(path); ok {
