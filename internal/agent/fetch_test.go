@@ -600,6 +600,32 @@ func TestValidityErrorsCarryNixOutput(t *testing.T) {
 	}
 }
 
+// #100: peers from DNS come in a random order, without this node, so no one
+// holder serves every fetch in the cluster.
+func TestDNSPeersAreShuffledAndSkipThisNode(t *testing.T) {
+	addrs := []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "fd00::4"}
+	local := map[string]bool{"10.0.0.3": true}
+	first := map[string]int{}
+	for range 200 {
+		got := dnsPeers(addrs, local, 9860)
+		if len(got) != 3 {
+			t.Fatalf("got %v, want the three other nodes", got)
+		}
+		for _, u := range got {
+			if u == "http://10.0.0.3:9860" {
+				t.Fatalf("this node's own address in %v", got)
+			}
+		}
+		first[got[0]]++
+	}
+	for _, u := range []string{"http://10.0.0.1:9860", "http://10.0.0.2:9860", "http://[fd00::4]:9860"} {
+		// Each comes first about 67 times in 200; never would mean a fixed order.
+		if first[u] < 30 {
+			t.Errorf("%s came first %d times in 200: %v", u, first[u], first)
+		}
+	}
+}
+
 // #98: an agent killed mid-restore leaves a .k3snix-tmp-* tree, read-only
 // like a finished one. RemoveStale deletes it and nothing else.
 func TestRemoveStaleRestores(t *testing.T) {

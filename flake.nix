@@ -161,6 +161,33 @@
         inherit pkgs;
         workloads = benchWorkloads.bench;
       };
+      # The same images of the bench workloads, for the OCI arms of the
+      # measured runs (#64), and the gate 10 check that each holds exactly
+      # its closure: nix build .#bench-images-check
+      ociImagesBench = import ./nix/images.nix {
+        inherit pkgs;
+        workloads = benchWorkloads.bench;
+      };
+      benchImagesCheck = pkgs.runCommand "bench-images-check" {
+        # The workload paths must be readable for nar-gzip to dump them.
+        roots = pkgs.lib.attrValues benchWorkloads.bench;
+      } ''
+        set -euo pipefail
+        ${pkgs.lib.concatStrings (
+          pkgs.lib.flatten (
+            pkgs.lib.mapAttrsToList (
+              g: byLabel:
+              pkgs.lib.mapAttrsToList (label: img: ''
+                mkdir -p $out/${g}
+                ${k3snix}/bin/k3snix-bench oci-layers -label ${label} -granularity ${g} ${img} > $out/${g}/${label}.json
+              '') byLabel
+            ) ociImagesBench
+          )
+        )}
+        ${k3snix}/bin/k3snix-bench nar-gzip -manifests ${closuresBench}/manifests > $out/nar-gzip.json
+        ${k3snix}/bin/k3snix-bench compare -check-only -manifests ${closuresBench}/manifests -images $out \
+          -nar-gzip $out/nar-gzip.json
+      '';
       closuresBenchLarge = import ./nix/closures-bench.nix {
         inherit pkgs;
         workloads = benchWorkloads.large;
@@ -196,6 +223,7 @@
           lrscheduler
           ;
         closures-bench = closuresBench;
+        bench-images-check = benchImagesCheck;
         closures-bench-large = closuresBenchLarge;
         # Upstream static binary: mount this file alone into Alpine dind nodes.
         # Keep in step with pkgs.k3s; the live script verifies the versions.
@@ -212,7 +240,7 @@
 
       legacyPackages.${system} = {
         # The OCI images by granularity and label, e.g. .#ociImages.fine.share-a
-        inherit ociImages;
+        inherit ociImages ociImagesBench;
 
         # NixOS VM tests. They need KVM, so they stay out of
         # `nix flake check` and CI: nix build .#tests.agent-nix -L
@@ -293,7 +321,10 @@
       # do, whatever nixpkgs a cluster builds its nodes from.
       nixosModules.node = {
         imports = [ ./nix/node.nix ];
-        _module.args.k3snixImages = ociImages;
+        _module.args.k3snixImages = {
+          ci = ociImages;
+          bench = ociImagesBench;
+        };
       };
 
       nixosModules.k3s-with-snapshotter =

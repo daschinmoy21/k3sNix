@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -22,9 +23,12 @@ import (
 	"k3snix/internal/nixbase32"
 )
 
+// fetchNarinfoTimeout bounds one narinfo request; a var so tests can
+// shorten it.
+var fetchNarinfoTimeout = 5 * time.Second
+
 // Fetch timeouts and bounds.
 const (
-	fetchNarinfoTimeout = 5 * time.Second
 	fetchNARTimeout     = 10 * time.Minute
 	defaultFetchWorkers = 4
 	maxFetchRequest     = 4 << 10
@@ -182,6 +186,10 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 			resp.GCRoot = filepath.Join(s.RootsDir, req.PodUID)
 		}
 	}
+	if errors.Is(err, errRootConflict) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		s.mu.Lock()
 		s.fetchFailures++
@@ -227,6 +235,7 @@ func (s *Server) Fetch(ctx context.Context, c closure.Closure) (FetchResp, error
 		byPath[p.Path] = p
 	}
 	peers := s.peerURLs()
+	dead := &deadPeers{}
 	var mu sync.Mutex
 	for _, level := range referenceLevels(m.MissingPaths, byPath) {
 		var (
@@ -240,7 +249,7 @@ func (s *Server) Fetch(ctx context.Context, c closure.Closure) (FetchResp, error
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				fp, err := s.fetchCoalesced(ctx, byPath[path], byPath, peers)
+				fp, err := s.fetchCoalesced(ctx, byPath[path], byPath, peers, dead)
 				mu.Lock()
 				defer mu.Unlock()
 				if err != nil {
@@ -328,7 +337,7 @@ func referenceLevels(missing []string, byPath map[string]closure.Path) [][]strin
 // fetchCoalesced fetches p once however many requests want it at the same
 // time. Requests that join a running fetch report it as coalesced with 0
 // bytes, so the bytes are counted once.
-func (s *Server) fetchCoalesced(ctx context.Context, p closure.Path, byPath map[string]closure.Path, peers []string) (FetchedPath, error) {
+func (s *Server) fetchCoalesced(ctx context.Context, p closure.Path, byPath map[string]closure.Path, peers []string, dead *deadPeers) (FetchedPath, error) {
 	s.mu.Lock()
 	if s.fetches == nil {
 		s.fetches = map[string]*fetchCall{}
@@ -361,7 +370,7 @@ func (s *Server) fetchCoalesced(ctx context.Context, p closure.Path, byPath map[
 
 	// The leader's fetch must not die with its own request while others
 	// wait on it.
-	source, n, wire, err := s.fetchPath(context.WithoutCancel(ctx), p, byPath, peers)
+	source, n, wire, err := s.fetchPath(context.WithoutCancel(ctx), p, byPath, peers, dead)
 	c.source, c.err = source, err
 	s.mu.Lock()
 	delete(s.fetches, p.Path)
@@ -423,12 +432,39 @@ func (s *Server) present(p closure.Path) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
+// deadPeers holds the peers that timed out or could not be reached during
+// one fetch. Every worker of the fetch skips them from then on, so an
+// unresponsive peer costs the fetch one timeout, not one per path (#91).
+type deadPeers struct {
+	mu  sync.Mutex
+	set map[string]bool
+}
+
+func (d *deadPeers) has(peer string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.set[peer]
+}
+
+func (d *deadPeers) add(peer string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.set == nil {
+		d.set = map[string]bool{}
+	}
+	d.set[peer] = true
+}
+
 // fetchPath tries every peer in order and then the origin. A source that
 // lacks the path, fails, or serves bytes that do not match the catalog is
-// skipped.
-func (s *Server) fetchPath(ctx context.Context, p closure.Path, byPath map[string]closure.Path, peers []string) (string, int64, int64, error) {
+// skipped; a peer that times out or cannot be reached is also marked dead
+// for the rest of the fetch.
+func (s *Server) fetchPath(ctx context.Context, p closure.Path, byPath map[string]closure.Path, peers []string, dead *deadPeers) (string, int64, int64, error) {
 	var errs []string
 	for _, peer := range peers {
+		if dead.has(peer) {
+			continue
+		}
 		n, wire, reqs, err := s.fetchFrom(ctx, peer, p, byPath)
 		if err == nil {
 			s.mu.Lock()
@@ -440,6 +476,12 @@ func (s *Server) fetchPath(ctx context.Context, p closure.Path, byPath map[strin
 		}
 		if !errors.Is(err, errNotServed) {
 			errs = append(errs, fmt.Sprintf("peer %s: %v", peer, err))
+		}
+		// A transport error: the connection failed or timed out, not a
+		// bad reply.
+		var ne net.Error
+		if errors.As(err, &ne) {
+			dead.add(peer)
 		}
 	}
 	if s.Origin == "" {
@@ -638,8 +680,9 @@ func getSmall(ctx context.Context, url string) ([]byte, error) {
 	return body, nil
 }
 
-// peerURLs returns the peer caches to try, in order: the static -peers list,
-// then every address -peers-dns resolves to except this node's own.
+// peerURLs returns the peer caches to try, in order: the static -peers list
+// as given, then every address -peers-dns resolves to except this node's
+// own, shuffled. It is called once per fetch.
 func (s *Server) peerURLs() []string {
 	out := append([]string(nil), s.Peers...)
 	if s.PeersDNS == "" {
@@ -650,18 +693,24 @@ func (s *Server) peerURLs() []string {
 		s.logError("peers", s.PeersDNS, err)
 		return out
 	}
-	local := localAddrs()
-	sort.Strings(addrs)
 	port := s.PeerPort
 	if port == 0 {
 		port = 9860
 	}
+	return append(out, dnsPeers(addrs, localAddrs(), port)...)
+}
+
+// dnsPeers turns resolved addresses into peer URLs in a random order, so
+// that when several nodes hold a path, fetches across the cluster spread
+// over them instead of all asking the same one first (#100).
+func dnsPeers(addrs []string, local map[string]bool, port int) []string {
+	var out []string
 	for _, a := range addrs {
-		if local[a] {
-			continue
+		if !local[a] {
+			out = append(out, "http://"+net.JoinHostPort(a, strconv.Itoa(port)))
 		}
-		out = append(out, "http://"+net.JoinHostPort(a, strconv.Itoa(port)))
 	}
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out
 }
 

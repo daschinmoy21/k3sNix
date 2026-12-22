@@ -52,10 +52,10 @@ func TestParsePathInfo(t *testing.T) {
 func TestParseProjectDoc(t *testing.T) {
 	doc := `{
 		"label": "churn-v1",
-		"root": "/nix/store/b-root",
+		"root": "/nix/store/44444444444444444444444444444444-b-root",
 		"paths": [
-			{"path": "/nix/store/b-root", "narSize": 2, "narHash": "sha256:bbb", "references": []},
-			{"path": "/nix/store/a-dep", "narSize": 1, "narHash": "sha256:aaa", "references": ["/nix/store/b-root"]}
+			{"path": "/nix/store/44444444444444444444444444444444-b-root", "narSize": 2, "narHash": "sha256:bbb", "references": []},
+			{"path": "/nix/store/11111111111111111111111111111111-a-dep", "narSize": 1, "narHash": "sha256:aaa", "references": ["/nix/store/44444444444444444444444444444444-b-root"]}
 		]
 	}`
 	c, err := Parse([]byte(doc))
@@ -65,10 +65,10 @@ func TestParseProjectDoc(t *testing.T) {
 	if c.Label != "churn-v1" {
 		t.Errorf("label = %q, want churn-v1", c.Label)
 	}
-	if c.Root != "/nix/store/b-root" {
-		t.Errorf("root = %q, want /nix/store/b-root", c.Root)
+	if c.Root != "/nix/store/44444444444444444444444444444444-b-root" {
+		t.Errorf("root = %q, want /nix/store/44444444444444444444444444444444-b-root", c.Root)
 	}
-	if len(c.Paths) != 2 || c.Paths[0].Path != "/nix/store/a-dep" || c.Paths[1].Path != "/nix/store/b-root" {
+	if len(c.Paths) != 2 || c.Paths[0].Path != "/nix/store/11111111111111111111111111111111-a-dep" || c.Paths[1].Path != "/nix/store/44444444444444444444444444444444-b-root" {
 		t.Errorf("paths not parsed/sorted: %+v", c.Paths)
 	}
 }
@@ -77,8 +77,8 @@ func TestParseLegacyDoc(t *testing.T) {
 	doc := `{
 		"id": "app",
 		"imageName": "app:v1",
-		"root": "/nix/store/r",
-		"paths": [{"path": "/nix/store/r", "narSize": 10, "narHash": "sha256-QUJDRA==", "references": []}]
+		"root": "/nix/store/88888888888888888888888888888888-r",
+		"paths": [{"path": "/nix/store/88888888888888888888888888888888-r", "narSize": 10, "narHash": "sha256-QUJDRA==", "references": []}]
 	}`
 	c, err := Parse([]byte(doc))
 	if err != nil {
@@ -87,8 +87,8 @@ func TestParseLegacyDoc(t *testing.T) {
 	if c.Label != "app" {
 		t.Errorf("label = %q, want app (from legacy id)", c.Label)
 	}
-	if c.Root != "/nix/store/r" {
-		t.Errorf("root = %q, want /nix/store/r", c.Root)
+	if c.Root != "/nix/store/88888888888888888888888888888888-r" {
+		t.Errorf("root = %q, want /nix/store/88888888888888888888888888888888-r", c.Root)
 	}
 	if c.Paths[0].NarHash != "sha256-QUJDRA==" {
 		t.Errorf("narHash = %q, want unchanged SRI form", c.Paths[0].NarHash)
@@ -138,7 +138,7 @@ func TestParseErrors(t *testing.T) {
 		{"malformed", `{"label": "x", "paths": [`},
 		{"empty object", `{}`},
 		{"empty paths", `{"label": "x", "paths": []}`},
-		{"missing label", `{"paths": [{"path": "/nix/store/x", "narSize": 1}]}`},
+		{"missing label", `{"paths": [{"path": "/nix/store/dddddddddddddddddddddddddddddddd-x", "narSize": 1}]}`},
 		{"missing path field", `{"paths": [{"narSize": 1}]}`},
 		{"unexpected key", `{"foo": 1}`},
 	}
@@ -178,13 +178,13 @@ func TestFingerprintVector(t *testing.T) {
 
 func TestMissingAgainst(t *testing.T) {
 	c := Closure{Paths: []Path{
-		{Path: "/nix/store/a", NarSize: 10},
-		{Path: "/nix/store/b", NarSize: 20},
-		{Path: "/nix/store/c", NarSize: 30},
+		{Path: "/nix/store/00000000000000000000000000000000-a", NarSize: 10},
+		{Path: "/nix/store/33333333333333333333333333333333-b", NarSize: 20},
+		{Path: "/nix/store/66666666666666666666666666666666-c", NarSize: 30},
 	}}
 	have := map[string]struct{}{
-		"/nix/store/a": {},
-		"/nix/store/c": {},
+		"/nix/store/00000000000000000000000000000000-a": {},
+		"/nix/store/66666666666666666666666666666666-c": {},
 	}
 	m := MissingAgainst(c, have)
 	if m.MissingBytes != 20 {
@@ -202,19 +202,19 @@ func TestMissingAgainst(t *testing.T) {
 	if m.TotalPaths != 3 {
 		t.Errorf("TotalPaths = %d, want 3", m.TotalPaths)
 	}
-	if len(m.MissingPaths) != 1 || m.MissingPaths[0] != "/nix/store/b" {
-		t.Errorf("MissingPaths = %v, want [/nix/store/b]", m.MissingPaths)
+	if len(m.MissingPaths) != 1 || m.MissingPaths[0] != "/nix/store/33333333333333333333333333333333-b" {
+		t.Errorf("MissingPaths = %v, want [/nix/store/33333333333333333333333333333333-b]", m.MissingPaths)
 	}
 }
 
 func TestDiffBytes(t *testing.T) {
 	a := Closure{Paths: []Path{
-		{Path: "/nix/store/x", NarSize: 1},
-		{Path: "/nix/store/y", NarSize: 2},
+		{Path: "/nix/store/dddddddddddddddddddddddddddddddd-x", NarSize: 1},
+		{Path: "/nix/store/ffffffffffffffffffffffffffffffff-y", NarSize: 2},
 	}}
 	b := Closure{Paths: []Path{
-		{Path: "/nix/store/y", NarSize: 2},
-		{Path: "/nix/store/z", NarSize: 5},
+		{Path: "/nix/store/ffffffffffffffffffffffffffffffff-y", NarSize: 2},
+		{Path: "/nix/store/gggggggggggggggggggggggggggggggg-z", NarSize: 5},
 	}}
 	if got := DiffBytes(a, b); got != 5 {
 		t.Errorf("DiffBytes = %d, want 5", got)
@@ -227,15 +227,15 @@ func TestDiffBytes(t *testing.T) {
 func TestCatalog(t *testing.T) {
 	dir := t.TempDir()
 	docs := map[string]string{
-		"churn-v1.json": `{"label": "churn-v1", "root": "/nix/store/r1", "paths": [
-			{"path": "/nix/store/r1", "narSize": 100, "narHash": "sha256:one", "references": []}
+		"churn-v1.json": `{"label": "churn-v1", "root": "/nix/store/99999999999999999999999999999999-r1", "paths": [
+			{"path": "/nix/store/99999999999999999999999999999999-r1", "narSize": 100, "narHash": "sha256:one", "references": []}
 		]}`,
-		"share-a.json": `{"label": "share-a", "root": "/nix/store/r2", "paths": [
-			{"path": "/nix/store/r2", "narSize": 200, "narHash": "sha256:two", "references": []},
-			{"path": "/nix/store/d", "narSize": 50, "narHash": "sha256:d", "references": ["/nix/store/r2"]}
+		"share-a.json": `{"label": "share-a", "root": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-r2", "paths": [
+			{"path": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-r2", "narSize": 200, "narHash": "sha256:two", "references": []},
+			{"path": "/nix/store/77777777777777777777777777777777-d", "narSize": 50, "narHash": "sha256:d", "references": ["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-r2"]}
 		]}`,
-		"z-churn-v1-alias.json": `{"label": "churn-v1-alias", "root": "/nix/store/r1", "paths": [
-			{"path": "/nix/store/r1", "narSize": 100, "narHash": "sha256:one", "references": []}
+		"z-churn-v1-alias.json": `{"label": "churn-v1-alias", "root": "/nix/store/99999999999999999999999999999999-r1", "paths": [
+			{"path": "/nix/store/99999999999999999999999999999999-r1", "narSize": 100, "narHash": "sha256:one", "references": []}
 		]}`,
 	}
 	for name, doc := range docs {
@@ -253,7 +253,7 @@ func TestCatalog(t *testing.T) {
 		t.Fatalf("LoadCatalog: %v", err)
 	}
 
-	want := Closure{Paths: []Path{{Path: "/nix/store/r1", NarSize: 100, NarHash: "sha256:one"}}}
+	want := Closure{Paths: []Path{{Path: "/nix/store/99999999999999999999999999999999-r1", NarSize: 100, NarHash: "sha256:one"}}}
 	got, ok := cat.Lookup(want.Fingerprint())
 	if !ok {
 		t.Fatal("Lookup by fingerprint failed for churn-v1")

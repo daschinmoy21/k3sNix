@@ -16,7 +16,8 @@
   config,
   lib,
   pkgs,
-  # nix/images.nix, passed by the flake's nixosModules.node.
+  # nix/images.nix of the CI fixtures and of the bench workloads, as
+  # { ci, bench }, passed by the flake's nixosModules.node.
   k3snixImages,
   ...
 }:
@@ -45,7 +46,7 @@ let
         inherit archive;
         ref = "k3snix-oci/${label}:${granularity}";
       }) byLabel
-    ) k3snixImages
+    ) k3snixImages.${cfg.workloads}
   );
 in
 {
@@ -73,6 +74,19 @@ in
       description = ''
         Container runtime: K3s's embedded containerd, or Docker through the
         bundled cri-dockerd (`--docker`), which matches the LRScheduler paper.
+      '';
+    };
+
+    workloads = lib.mkOption {
+      type = lib.types.enum [
+        "ci"
+        "bench"
+      ];
+      default = "ci";
+      description = ''
+        Which images the registry serves: the CI fixtures (nix/workloads.nix)
+        or the bench workloads of the measured runs (nix/workloads-bench.nix).
+        Matches the cluster file's `workloads` for hack/harness.py.
       '';
     };
 
