@@ -331,6 +331,8 @@ def extender_arg(cluster, flag):
     for i, a in enumerate(args):
         name, eq, value = a.lstrip("-").partition("=")
         if a.startswith("-") and name == flag:
+            if not eq and i + 1 == len(args):
+                raise ValueError(f"k3snix-extender: -{flag} is the last argument and has no value")
             return value if eq else args[i + 1]
     return None
 

@@ -201,6 +201,8 @@ class ExtenderArgs(unittest.TestCase):
         self.assertEqual(harness.extender_arg(c, "agent-timeout"), "500ms")
         self.assertIsNone(harness.extender_arg(c, "recent"))
         self.assertIsNone(harness.extender_arg(self.cluster([]), "recent-window"))
+        with self.assertRaisesRegex(ValueError, "no value"):
+            harness.extender_arg(self.cluster(["-listen=:9870", "-recent-window"]), "recent-window")
 
     def test_go_durations(self):
         for s, want in [("0", 0), ("10s", 10), ("500ms", 0.5), ("1m30s", 90), ("1.5h", 5400)]:
