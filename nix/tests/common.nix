@@ -93,6 +93,10 @@
         assert sorted((d["run"]["arm"], d["run"]["granularity"]) for d in docs) == \
             sorted((a, g) for a, g, _, _ in runs), docs
         for d in docs:
+            # #101: the k3snix arm records its extender's -scale-bytes, read
+            # from the cluster; deploy/30-extender.yaml runs held-share (0).
+            if d["run"]["arm"] == "k3snix":
+                assert d["run"]["scale_bytes"] == 0, d["run"]
             for p in d["pods"]:
                 assert p["ready_s"] is not None, (d["run"]["b"], p)
                 if d["run"]["arm"] in harness.HOST_STORE:

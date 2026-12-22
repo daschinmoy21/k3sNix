@@ -26,6 +26,8 @@ Schema "k3snix-result/1". A null number means the run could not measure it.
              below, spec.md section 6.3), "shaped_mbps" (the tc limit
              between nodes, null when unshaped), "gap_s" (null unless the
              trace has several pods), "replicas" (burst only, else null),
+             "scale_bytes" (the k3snix extender's -scale-bytes, 0 for
+             held-share scoring; null for the arms it does not schedule),
              "repetition", "seed", "commit"},
      "pods": [{"name", "label", "node" (null: never scheduled),
                "ready_s" (null: never ready), "scheduling_s", "download_s",
@@ -80,7 +82,7 @@ B_ORDER = ["B0", "B1", "B2", "B3", "B4", "B5", "B5s"]
 RUN_KEYS = {
     "cluster": str, "nodes": list, "rtt_ms": "num?", "bandwidth_mbps": "num?",
     "runtime": str, "arm": str, "b": str, "workloads": str, "scenario": str,
-    "store_state": str, "shaped_mbps": "num?", "gap_s": "num?", "replicas": "int?", "repetition": int, "seed": int,
+    "store_state": str, "shaped_mbps": "num?", "gap_s": "num?", "replicas": "int?", "scale_bytes": "int?", "repetition": int, "seed": int,
     "commit": str,
 }
 POD_KEYS = {
@@ -162,6 +164,10 @@ def validate(doc):
         raise Invalid("run: rtt_ms and bandwidth_mbps are measured on every cluster but the local test one")
     if run["shaped_mbps"] is not None and run["shaped_mbps"] < 0:
         raise Invalid(f"run.shaped_mbps: {run['shaped_mbps']!r}; use null for an unshaped link")
+    # #101: the placement rule behind a k3snix result is part of the result.
+    if (run["scale_bytes"] is None) == (arm == "k3snix") or (run["scale_bytes"] or 0) < 0:
+        raise Invalid(f"run.scale_bytes: {run['scale_bytes']!r}; the k3snix arm records its extender's "
+                      "-scale-bytes (0 or more), every other arm null")
     if arm in CONTAINERD_ONLY and run["runtime"] != "containerd":
         raise Invalid(f"run.runtime: {arm} runs on containerd only")
     if not run["nodes"]:
@@ -207,7 +213,7 @@ def _row(d):
     # -1 for an unshaped link sorts it first.
     return (r["cluster"], r["runtime"], r["workloads"], r["scenario"], r["store_state"],
             -1 if r["shaped_mbps"] is None else r["shaped_mbps"], r["gap_s"] or 0, r["replicas"] or 0,
-            B_ORDER.index(r["b"]), r["b"], r["arm"], r["granularity"] or "–")
+            B_ORDER.index(r["b"]), r["b"], r["arm"], r["granularity"] or "–", r["scale_bytes"] or 0)
 
 
 def percentile(values, p):
@@ -236,9 +242,11 @@ def _runs(runs):
 
 
 def _labels(key):
-    c, rt, wl, sc, st, mbps, gap, reps, _, b, arm, g = key
+    c, rt, wl, sc, st, mbps, gap, reps, _, b, arm, g, scale = key
+    # Held share (0) is the k3snix arm's rule; another scale is named (#101).
+    arm = f"`{arm}`" + (f" -scale-bytes={scale}" if scale else "")
     return (f"| {c} | {rt} | {wl} | {sc} | {st} | {'–' if mbps < 0 else f'{mbps:g}'} "
-            f"| {f'{gap:g}' if gap else '–'} | {reps or '–'} | {b} | `{arm}` | {g} |")
+            f"| {f'{gap:g}' if gap else '–'} | {reps or '–'} | {b} | {arm} | {g} |")
 
 
 ROW_HEAD = "| Cluster | Runtime | Workloads | Scenario | Store | Shaped Mbps | Gap s | Replicas | B | Arm | Granularity |"

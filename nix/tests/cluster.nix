@@ -206,12 +206,12 @@ pkgs.testers.runNixOSTest {
         assert "- -peer-port=9860\n" in agent, "agent args changed"
         apply(agent.replace("http://k3snix-origin.k3snix.svc.cluster.local:9877", f"http://{origin_ip}:9877")
               .replace("- -peer-port=9860\n", "- -peer-port=9860\n            - -load-interval=0\n"))
-        # Held-share scoring (-scale-bytes=0): the pinned closures are far
-        # below the default byte scale, which would score every node about 10.
+        # Held-share scoring (-scale-bytes=0), as deploy/ ships it: the pinned
+        # closures are far below the flag's default byte scale, which would
+        # score every node about 10.
         extender = server.succeed("cat /etc/k3snix/extender.yaml")
-        assert "- -agent-timeout=500ms\n" in extender, "extender args changed"
-        apply(extender.replace("image: k3snix:dev", "image: k3snix:nix")
-              .replace("- -agent-timeout=500ms\n", "- -agent-timeout=500ms\n            - -scale-bytes=0\n"))
+        assert "- -scale-bytes=0\n" in extender, "extender no longer runs held-share scoring"
+        apply(extender.replace("image: k3snix:dev", "image: k3snix:nix"))
         apply(re.sub(r"image: registry.k8s.io/kube-scheduler:\S+", "image: registry.k8s.io/kube-scheduler:v1.36.4",
                      server.succeed("cat /etc/k3snix/scheduler.yaml")))
         lr = server.succeed("cat /etc/k3snix/lrscheduler.yaml")

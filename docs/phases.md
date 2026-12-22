@@ -83,6 +83,9 @@ from the Week 5 runs. A burst arrives before any CPU sample rises, so the
 load factor alone let six replicas pile onto the warm node in the VM
 cluster; a node ranked top for a closure in the last `-recent-window` (10 s)
 now scores as cold for it, and the trace marks it `recent` (#63).
+`deploy/30-extender.yaml` runs `-scale-bytes=0` (held share for every
+closure, #101), so there replicas of a small closure are kept off a hot node
+by the load factor and by that recent window, not by the byte scale.
 
 A pod's closure comes from the catalog by its `k3snix.io/root` annotation.
 The k3d smoke checks the placement against the extender's trace, the

@@ -28,6 +28,11 @@ spec:
             - -catalog=/catalog
             - -agent-url=http://{ip}:9860
             - -agent-timeout=500ms
+            # Held-share scoring: the node holding the largest share of the
+            # closure's bytes wins. The flag's default (256 MiB) barely
+            # separates nodes for closures well under it, which is every
+            # bench workload (#101).
+            - -scale-bytes=0
           ports:
             - containerPort: 9870
           readinessProbe:

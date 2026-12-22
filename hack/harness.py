@@ -475,6 +475,7 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
             "workloads": w, "scenario": scenario, "store_state": state,
             "shaped_mbps": spec["shaped_mbps"], "gap_s": gap if gapped else None,
             "replicas": replicas if scenario == "burst" else None,
+            "scale_bytes": extender_scale_bytes(cluster) if arm == "k3snix" else None,
             "repetition": repetition, "seed": seed, "commit": commit or _commit(),
         },
         "pods": pods,
@@ -485,6 +486,18 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
     with open(path, "w") as fh:
         json.dump(doc, fh, indent=1)
     return path
+
+
+# internal/extender DefaultScaleBytes: what the extender scores with when
+# its deployment does not pass -scale-bytes.
+EXTENDER_DEFAULT_SCALE_BYTES = 256 << 20
+
+
+def extender_scale_bytes(cluster):
+    """The -scale-bytes of the deployed k3snix extender (#101): 0 is
+    held-share scoring, the rule of the offline model and the VM test."""
+    value = extender_arg(cluster, "scale-bytes")
+    return EXTENDER_DEFAULT_SCALE_BYTES if value is None else int(value)
 
 
 def _commit():
