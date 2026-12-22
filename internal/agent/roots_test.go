@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"k3snix/internal/closure"
 	"k3snix/internal/nar"
@@ -152,6 +154,26 @@ func TestReconcileNeedsItsOwnPodInPodsDir(t *testing.T) {
 	mustDir(t, filepath.Join(n.PodsDir, uidB))
 	if removed, err := n.Reconcile(); err != nil || removed != 1 {
 		t.Fatalf("Reconcile = %d, %v; want pod A's root removed", removed, err)
+	}
+}
+
+func TestRunReconcilerLogsAFailureOnce(t *testing.T) {
+	n := newServer(t, t.TempDir())
+	n.RootsDir = t.TempDir()
+	n.PodsDir = t.TempDir()
+	n.SelfPodUID = uidB
+	var buf bytes.Buffer
+	n.Log = log.New(&buf, "", 0)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		n.RunReconciler(time.Millisecond, stop)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	<-done
+	if got := strings.Count(buf.String(), "removing no root"); got != 1 {
+		t.Fatalf("failure logged %d times, want once: %q", got, buf.String())
 	}
 }
 

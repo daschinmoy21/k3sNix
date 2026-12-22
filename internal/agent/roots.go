@@ -160,17 +160,27 @@ func (s *Server) Reconcile() (int, error) {
 	return removed, nil
 }
 
-// RunReconciler calls Reconcile every interval until stop is closed.
+// RunReconciler calls Reconcile every interval until stop is closed. A
+// failure is logged when its text changes, not on every tick.
 func (s *Server) RunReconciler(interval time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	last := ""
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
-			if _, err := s.Reconcile(); err != nil {
+			_, err := s.Reconcile()
+			switch {
+			case err != nil && err.Error() != last:
 				s.logError("roots", s.RootsDir, err)
+				last = err.Error()
+			case err == nil && last != "":
+				if s.Log != nil {
+					s.Log.Printf("roots: reconcile ok again")
+				}
+				last = ""
 			}
 		}
 	}
