@@ -244,6 +244,56 @@ func TestReconcileDropsHoldsOnlyWhenNoFetchRuns(t *testing.T) {
 	}
 }
 
+// #97: a pod roots one closure. A second closure for the same pod is
+// refused and the first stays rooted; the same closure again succeeds.
+func TestSecondClosureForAPodIsRefused(t *testing.T) {
+	f := newFetchFixture(t)
+	f.addTool(t)
+	_, origin := f.serve(t, f.origin, nil)
+	dir, roots := t.TempDir(), t.TempDir()
+	n, srv := f.serve(t, dir, nil)
+	n.Origin = origin.URL
+	n.RootsDir = roots
+	if code, _, raw := postFetch(t, srv.URL, `{"label":"app","pod_uid":"`+uidA+`"}`); code != 200 {
+		t.Fatalf("fetch app: %d %s", code, raw)
+	}
+	if code, _, raw := postFetch(t, srv.URL, `{"label":"tool","pod_uid":"`+uidA+`"}`); code != http.StatusConflict {
+		t.Fatalf("fetch tool for the same pod: %d %s, want 409", code, raw)
+	}
+	if target, err := os.Readlink(filepath.Join(roots, uidA)); err != nil || target != filepath.Join(dir, fAppName) {
+		t.Fatalf("root for pod A -> %q (%v), want the app path still", target, err)
+	}
+	if code, _, raw := postFetch(t, srv.URL, `{"label":"app","pod_uid":"`+uidA+`"}`); code != 200 {
+		t.Fatalf("fetch app again: %d %s", code, raw)
+	}
+}
+
+// #97: concurrent addRoot calls for one pod share no temp link, so none
+// loses its link to another between Symlink and Rename.
+func TestConcurrentAddRootForOnePod(t *testing.T) {
+	dir := t.TempDir()
+	mustDir(t, filepath.Join(dir, fAppName))
+	n := newServer(t, dir)
+	n.RootsDir = t.TempDir()
+	c := closure.Closure{Root: "/nix/store/" + fAppName}
+	errs := make(chan error, 64)
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- n.addRoot(uidA, c)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("addRoot: %v", err)
+		}
+	}
+}
+
 func TestAddRootRefusesAMissingRoot(t *testing.T) {
 	n := newServer(t, t.TempDir())
 	n.RootsDir = t.TempDir()
