@@ -40,7 +40,9 @@ LRScheduler (deploy/):
   {"name", "runtime" (containerd|docker), "workloads" (bench|ci),
    "registry" (host:port), "catalog" (directory of <label>.json manifests),
    "rtt_ms", "bandwidth_mbps" (measured; null only for the "local" test
-   cluster), "shaped_mbps" (null: unshaped),
+   cluster), "shaped_mbps" (the tc limit every node's private interface
+   gets before each run, k3snix-shape; null: unshaped, and any limit left
+   from an earlier run is removed),
    "nodes": [{"name" (the Kubernetes node name), "ssh" (user@host), "cpus", "memory_mib",
               "worker" (true: runs workload pods)}]}
 kubectl uses the usual KUBECONFIG. Byte counts come from each host-store
@@ -350,6 +352,31 @@ def go_duration_s(s):
     return sum(float(n) * GO_UNITS[u] for n, u in parts)
 
 
+def shape(cluster):
+    """Set every node's tc limit to the cluster file's shaped_mbps, or clear
+    it, and read it back, so the result records the limit in force."""
+    want = cluster.spec["shaped_mbps"]
+    arg = "off" if want is None else str(want)
+    for n in cluster.spec["nodes"]:
+        cluster.node_exec(n, shlex.join(["k3snix-shape", arg]))
+        got = cluster.node_exec(n, "k3snix-shape show").strip()
+        ok = got == "off" if want is None else got != "off" and abs(float(got) - want) <= 1e-3 * want
+        if not ok:
+            raise RuntimeError(f"{n['name']}: tc limit is {got}, want {arg}")
+
+
+def unshape(cluster):
+    """Clear every node's tc limit; returns how many nodes it failed on."""
+    failed = 0
+    for n in cluster.spec["nodes"]:
+        try:
+            cluster.node_exec(n, "k3snix-shape off")
+        except Exception as e:  # one unreachable node must not leave the rest shaped
+            failed += 1
+            print(f"FAILED to clear the tc limit on {n['name']}: {e}", file=sys.stderr, flush=True)
+    return failed
+
+
 def seed_state(cluster, arm, granularity, scenario, state, seed, run_id):
     """Put the cluster in the scenario's starting state; returns the seeded
     worker, or None."""
@@ -406,6 +433,8 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
     try:
         reset(cluster, kind)
         seed_state(cluster, arm, granularity, scenario, state, seed, run_id)
+        # After seeding, which need not crawl at the sweep's rates.
+        shape(cluster)
         snaps = os.path.join(out, "snapshots", run_id)
         os.makedirs(snaps, exist_ok=True)
         want = {}
@@ -500,14 +529,18 @@ def main(argv=None):
     if not runs:
         p.error(f"no --arm runs on this {kind} cluster on {cluster.spec['runtime']}")
     failed = 0
-    for arm, g, scenario, rep in runs:
-        state = a.store_state if scenario == "burst" else None
-        try:
-            print(run(cluster, arm, g, scenario, a.seed * 1000 + rep, rep, state, a.gap, a.replicas,
-                      a.out, a.timeout), flush=True)
-        except Exception as e:  # one failed run does not stop the campaign
-            failed += 1
-            print(f"FAILED {arm} {g} {scenario} r{rep}: {e}", file=sys.stderr, flush=True)
+    try:
+        for arm, g, scenario, rep in runs:
+            state = a.store_state if scenario == "burst" else None
+            try:
+                print(run(cluster, arm, g, scenario, a.seed * 1000 + rep, rep, state, a.gap, a.replicas,
+                          a.out, a.timeout), flush=True)
+            except Exception as e:  # one failed run does not stop the campaign
+                failed += 1
+                print(f"FAILED {arm} {g} {scenario} r{rep}: {e}", file=sys.stderr, flush=True)
+    finally:
+        if cluster.spec["shaped_mbps"] is not None:
+            failed += unshape(cluster)
     return 1 if failed else 0
 
 

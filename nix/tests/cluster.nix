@@ -26,6 +26,8 @@
 #     worker ends holding the whole closure (5); a taint keeps a pod off
 #     the warm node, and a burst does not pile onto it (9); with the
 #     extender gone, k3snix pods still schedule (8)
+#   - k3snix-shape (#65) holds the server's private link to a tc limit, and
+#     lifting it restores the speed
 #   - k3snix-store-state (#60) resets every worker to cold, re-pushes a
 #     deleted image to the registry, seeds a closure and an image, and
 #     snapshots what a real deploy (skew) leaves behind
@@ -395,6 +397,31 @@ pkgs.testers.runNixOSTest {
                 # One layer per store path, or all in one, plus the
                 # customisation layer.
                 assert len(got["layers"]) == want, (label, g, len(got["layers"]), want)
+
+    with subtest("k3snix-shape holds the server's private link to the limit (#65)"):
+        # The largest layer of any image: one blob, downloaded by a worker
+        # from the registry on the server, whose egress is shaped.
+        accept = "application/vnd.docker.distribution.manifest.v2+json"
+        size, digest, label = max(
+            (layer["size"], layer["digest"], l)
+            for l in manifests
+            for layer in json.loads(server.succeed(
+                f"curl -sSf -H 'Accept: {accept}' http://{registry}/v2/k3snix-oci/{l}/manifests/coarse"))["layers"])
+        url = f"http://{registry}/v2/k3snix-oci/{label}/blobs/{digest}"
+
+        def mbps():
+            return float(workers["worker1"].succeed(f"curl -sSf -o /dev/null -w '%{{speed_download}}' {url}")) * 8 / 1e6
+
+        limit = 20
+        server.succeed(f"k3snix-shape {limit}")
+        assert server.succeed("k3snix-shape show").strip() == str(limit)
+        shaped = mbps()
+        server.succeed("k3snix-shape off")
+        assert server.succeed("k3snix-shape show").strip() == "off"
+        unshaped = mbps()
+        print(f"{size} bytes: {shaped:.1f} Mbit/s shaped at {limit}, {unshaped:.1f} unshaped")
+        assert shaped <= limit * 1.1, shaped
+        assert unshaped > limit * 1.5, unshaped
 
     with subtest(f"a worker pulls both granularities over HTTP on {runtime} and runs them"):
         for g in ["fine", "coarse"]:

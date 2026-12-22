@@ -431,7 +431,7 @@ func TestReferencesAskUnderTheHostStoreName(t *testing.T) {
 	mustDir(t, filepath.Join(dir, name))
 	s := newServer(t, dir)
 	s.NixStoreDir = "/nix/store"
-	if refs := s.references(filepath.Join(dir, name)); len(refs) == 0 {
-		t.Fatalf("no references for %s: asked under the agent's path, not /nix/store", name)
+	if refs, err := s.references(filepath.Join(dir, name)); err != nil || len(refs) == 0 {
+		t.Fatalf("references for %s: %v, %v: asked under the agent's path, not /nix/store", name, refs, err)
 	}
 }
