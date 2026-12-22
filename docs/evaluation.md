@@ -183,6 +183,15 @@ most closures have no program of their own. The server serves them from an in-cl
 which `k3snix-registry-push` fills with `k3snix-oci/<label>:<granularity>`
 for every closure at boot.
 
+The measured runs use the bench workloads (`nix/workloads-bench.nix`), so the
+OCI arms need their images too (#64): `.#ociImagesBench.<granularity>.<label>`,
+from the same `nix/images.nix`. A node's `k3snix.node.workloads` (`ci` by
+default, or `bench`) picks which set its registry serves, and must match the
+cluster file's `workloads`. `nix build .#bench-images-check` proves gate 10
+for them: every fine and coarse image holds exactly its closure's paths plus
+the shared layer (fine: one layer per path, 3 to 74 paths). It downloads the
+bench closures, so it is not in `nix flake check`.
+
 Granularity is a crossover axis: k3snix's placement advantage over LRScheduler
 is expected to be small on fine images and larger on coarse ones.
 
