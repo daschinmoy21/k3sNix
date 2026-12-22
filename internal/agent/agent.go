@@ -134,6 +134,8 @@ type Server struct {
 	// gcMu keeps /v1/gc from removing paths while a fetch has listed the
 	// store but not yet rooted its closure.
 	gcMu sync.RWMutex
+	// rootMu serializes addRoot's check-and-rename of a pod's root.
+	rootMu sync.Mutex
 
 	fetchState
 
