@@ -460,7 +460,12 @@ func (s *Server) serveNarinfo(w http.ResponseWriter, r *http.Request, hash strin
 		narHash, narSize = res.hash, res.size
 		fileHash, fileSize = res.fileHash, res.fileSize
 	}
-	refs := s.references(path)
+	refs, err := s.references(path)
+	if err != nil {
+		s.logError("references", path, err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/x-nix-narinfo")
 	storePath := filepath.Join(s.nixStoreDir(), filepath.Base(path))
 	fmt.Fprintf(w, "StorePath: %s\n", storePath)
@@ -771,7 +776,10 @@ func gzipDump(nar *os.File, res dumpResult) (dumpResult, error) {
 
 // references returns the sorted basenames a store path refers to: from the
 // catalog when the path appears there, else from nix-store, else nothing.
-func (s *Server) references(path string) []string {
+// references names path's references. For a path the catalog does not
+// describe it asks nix-store, and a failed query is an error: an empty list
+// would make a client register the path without its dependencies (#95).
+func (s *Server) references(path string) ([]string, error) {
 	var refs []string
 	if p, ok := s.catalogPath(path); ok {
 		for _, ref := range p.References {
@@ -787,14 +795,14 @@ func (s *Server) references(path string) []string {
 		}
 		out, err := exec.Command("nix-store", args...).Output()
 		if err != nil {
-			s.logError("references", path, cmdError("nix-store -q --references", err))
+			return nil, cmdError("nix-store -q --references", err)
 		}
 		for _, line := range strings.Fields(string(out)) {
 			refs = append(refs, filepath.Base(line))
 		}
 	}
 	sort.Strings(refs)
-	return refs
+	return refs, nil
 }
 
 func (s *Server) logError(kind, path string, err error) {

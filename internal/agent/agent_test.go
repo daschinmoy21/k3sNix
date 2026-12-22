@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,40 @@ func mustDir(t *testing.T, p string) {
 	t.Helper()
 	if err := os.MkdirAll(p, 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// fakeNixStore puts a nix-store first on PATH whose -q --references prints
+// nothing and exits with code: a path with no references (0), or a failed
+// query. Every other command fails, so dumps use the Go NAR writer.
+func fakeNixStore(t *testing.T, code int) {
+	t.Helper()
+	bin := t.TempDir()
+	mustFile(t, filepath.Join(bin, "nix-store"), []byte(fmt.Sprintf(
+		"#!/bin/sh\n[ \"$1 $2\" = \"-q --references\" ] && [ %d = 0 ] && exit 0\necho nix-store failed >&2\nexit 1\n", code)))
+	if err := os.Chmod(filepath.Join(bin, "nix-store"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// #95: a failed reference query fails the narinfo. An empty References
+// line would make a client register the path without its dependencies.
+func TestNarinfoFailsWhenReferencesCannotBeQueried(t *testing.T) {
+	fakeNixStore(t, 1)
+	dir := t.TempDir()
+	mustDir(t, filepath.Join(dir, "cccccccccccccccccccccccccccccccc-tiny"))
+	s := newServer(t, dir)
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/cccccccccccccccccccccccccccccccc.narinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError || bytes.Contains(body, []byte("References:")) {
+		t.Fatalf("narinfo: %d %q, want 500 and no narinfo", resp.StatusCode, body)
 	}
 }
 
@@ -161,6 +196,7 @@ func TestMissingBytesLabelLookup(t *testing.T) {
 }
 
 func TestBasenameAliasHTTP(t *testing.T) {
+	fakeNixStore(t, 0) // a leaf: no references
 	dir := t.TempDir()
 	mustDir(t, filepath.Join(dir, "ffffffffffffffffffffffffffffffff-real"))
 	s := newServer(t, dir)
@@ -311,6 +347,7 @@ func TestDumpFailureRetries(t *testing.T) {
 }
 
 func TestNarinfoMatchesNARBody(t *testing.T) {
+	fakeNixStore(t, 0) // a leaf: no references
 	dir := t.TempDir()
 	p := filepath.Join(dir, "cccccccccccccccccccccccccccccccc-tiny")
 	mustDir(t, p)
@@ -385,6 +422,7 @@ func TestNarinfoMatchesNARBody(t *testing.T) {
 }
 
 func TestDumpMissingTempDir(t *testing.T) {
+	fakeNixStore(t, 0) // a leaf: no references
 	// Minimal container images ship no /tmp; the dump must create the
 	// system temp dir instead of failing with ENOENT.
 	dir := t.TempDir()
@@ -487,6 +525,7 @@ func TestCacheInfoHealthMetrics(t *testing.T) {
 }
 
 func TestStrictCacheRouting(t *testing.T) {
+	fakeNixStore(t, 0) // a leaf: no references
 	dir := t.TempDir()
 	mustDir(t, filepath.Join(dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg"))
 	// Entries whose hash is outside the nix base32 alphabet exist on disk,

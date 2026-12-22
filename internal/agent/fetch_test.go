@@ -454,8 +454,8 @@ func TestFetchIntoNixStore(t *testing.T) {
 	// materializer's store.
 	bare := newServer(t, storeDir)
 	bare.Materializer = n.Materializer
-	if refs := bare.references(filepath.Join(storeDir, fAppName)); !slices.Contains(refs, fLibName) {
-		t.Fatalf("references %v lack %s", refs, fLibName)
+	if refs, err := bare.references(filepath.Join(storeDir, fAppName)); err != nil || !slices.Contains(refs, fLibName) {
+		t.Fatalf("references %v (%v) lack %s", refs, err, fLibName)
 	}
 }
 
