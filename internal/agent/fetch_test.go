@@ -454,8 +454,8 @@ func TestFetchIntoNixStore(t *testing.T) {
 	// materializer's store.
 	bare := newServer(t, storeDir)
 	bare.Materializer = n.Materializer
-	if refs := bare.references(filepath.Join(storeDir, fAppName)); !slices.Contains(refs, fLibName) {
-		t.Fatalf("references %v lack %s", refs, fLibName)
+	if refs, err := bare.references(filepath.Join(storeDir, fAppName)); err != nil || !slices.Contains(refs, fLibName) {
+		t.Fatalf("references %v (%v) lack %s", refs, err, fLibName)
 	}
 }
 
@@ -597,5 +597,74 @@ func TestValidityErrorsCarryNixOutput(t *testing.T) {
 	_, err := NixMaterializer{To: "bogus://store"}.invalid([]string{"/nix/store/" + fLibName})
 	if err == nil || !strings.Contains(err.Error(), "bogus") {
 		t.Fatalf("error %v lacks nix-store's message", err)
+	}
+}
+
+// #100: peers from DNS come in a random order, without this node, so no one
+// holder serves every fetch in the cluster.
+func TestDNSPeersAreShuffledAndSkipThisNode(t *testing.T) {
+	addrs := []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "fd00::4"}
+	local := map[string]bool{"10.0.0.3": true}
+	first := map[string]int{}
+	for range 200 {
+		got := dnsPeers(addrs, local, 9860)
+		if len(got) != 3 {
+			t.Fatalf("got %v, want the three other nodes", got)
+		}
+		for _, u := range got {
+			if u == "http://10.0.0.3:9860" {
+				t.Fatalf("this node's own address in %v", got)
+			}
+		}
+		first[got[0]]++
+	}
+	for _, u := range []string{"http://10.0.0.1:9860", "http://10.0.0.2:9860", "http://[fd00::4]:9860"} {
+		// Each comes first about 67 times in 200; never would mean a fixed order.
+		if first[u] < 30 {
+			t.Errorf("%s came first %d times in 200: %v", u, first[u], first)
+		}
+	}
+}
+
+// #98: an agent killed mid-restore leaves a .k3snix-tmp-* tree, read-only
+// like a finished one. RemoveStale deletes it and nothing else.
+func TestRemoveStaleRestores(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, dirTmpPrefix+"x1y2-"+fAppName)
+	mustDir(t, filepath.Join(stale, "bin"))
+	mustFile(t, filepath.Join(stale, "bin", "app"), []byte("half"))
+	for _, p := range []string{filepath.Join(stale, "bin"), stale} {
+		if err := os.Chmod(p, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustDir(t, filepath.Join(dir, fLibName))
+	got, err := DirMaterializer{Dir: dir}.RemoveStale()
+	if err != nil || len(got) != 1 || got[0] != stale {
+		t.Fatalf("RemoveStale = %v, %v; want [%s]", got, err, stale)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale restore still there: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, fLibName)); err != nil {
+		t.Fatalf("store path removed: %v", err)
+	}
+}
+
+// A tree that cannot be deleted is reported as an error, not as removed.
+func TestRemoveStaleReportsFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	stale := filepath.Join(dir, dirTmpPrefix+"x1y2-"+fAppName)
+	mustDir(t, stale)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	got, err := DirMaterializer{Dir: dir}.RemoveStale()
+	if len(got) != 0 || err == nil || !strings.Contains(err.Error(), stale) {
+		t.Fatalf("RemoveStale = %v, %v; want nothing removed and an error naming %s", got, err, stale)
 	}
 }

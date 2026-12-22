@@ -9,6 +9,12 @@ spec:
   selector:
     matchLabels:
       app: k3snix-agent
+  # No surge: the agent's startup cleanup of unfinished restores needs no two agents on one node's store.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   template:
     metadata:
       labels:
@@ -53,6 +59,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # -pod-uid: roots are only removed while -kubelet-pods-dir holds
+            # this pod's own directory, proof that it is the live one (#99).
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             # With no CPU limit Go runs one scheduler thread per node core,
             # each with its own allocation cache. The agent waits on the
             # network and disk, so two are enough, and RSS drops by ~4-5 MB

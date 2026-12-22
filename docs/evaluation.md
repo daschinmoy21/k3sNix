@@ -200,6 +200,15 @@ most closures have no program of their own. The server serves them from an in-cl
 which `k3snix-registry-push` fills with `k3snix-oci/<label>:<granularity>`
 for every closure at boot.
 
+The measured runs use the bench workloads (`nix/workloads-bench.nix`), so the
+OCI arms need their images too (#64): `.#ociImagesBench.<granularity>.<label>`,
+from the same `nix/images.nix`. A node's `k3snix.node.workloads` (`ci` by
+default, or `bench`) picks which set its registry serves, and must match the
+cluster file's `workloads`. `nix build .#bench-images-check` proves gate 10
+for them: every fine and coarse image holds exactly its closure's paths plus
+the shared layer (fine: one layer per path, 3 to 74 paths). It downloads the
+bench closures, so it is not in `nix flake check`.
+
 Granularity is a crossover axis: k3snix's placement advantage over LRScheduler
 is expected to be small on fine images and larger on coarse ones.
 
@@ -298,7 +307,7 @@ between nodes, runtime, arm, image granularity, scenario, and the git commit.
 Each run writes one result file in the schema `hack/results.py` documents and
 checks (`k3snix-result/1`). The file holds the run's metadata, including its
 B number, workload set, store state, the `tc` limit between nodes (null when
-unshaped) and trace settings (the gap for a trace of several pods, the
+unshaped; see below) and trace settings (the gap for a trace of several pods, the
 replicas for a burst; null otherwise), one record per pod and the cluster
 metrics; a value the run could not measure is null. A pod's `bytes_origin`
 and `bytes_peer` are bytes on the network, gzip layers or NARs as sent, so
@@ -369,6 +378,45 @@ registry's transfers. `nix build .#tests.cluster-containerd -L` (and
 `nix build .#tests.p2p -L` runs it on B3, after checking that a worker pulls
 an image from its peer while the registry is stopped.
 
+## Correctness gates
+
+[spec.md §7](./spec.md#7-correctness-gates): no timing from an arm is
+reported until every gate passes on that arm and runtime on the `local`
+cluster. What proves each gate (#63), with unit tests from `nix flake check`
+and VM tests from `nix build .#tests.<name> -L`:
+
+| Gate | Arms | Unit tests | VM tests |
+|---|---|---|---|
+| 1 Integrity | B4, B5 | `TestFetchSkipsCorruptPeer`, `TestFetchFailsOnCorruptOriginAndLeavesNoPartialPath`, `TestNARRefusedWhenDumpDisagreesWithCatalog`, `TestOriginNARProbeRejectsBadNAR` | `agent-nix`, `cluster-*`: `nix-store --verify-path` on fetched paths |
+| 2 No partial visibility | B4, B5 | `TestFetchFailsWithoutSourceAndLeavesNoPartialPath`, `TestFetchRetryAfterMidClosureFailureFetchesOnlyTheRest`, `TestDumpEvictionRemovesTempFile`, `TestRestoreRefusesExistingDestination`, `TestSkipsPathsNixIsWriting` | |
+| 3 Coalescing | B4, B5 | `TestFetchCoalescesConcurrentRequests`, `TestCoalescedDump`, `TestCoalescedWaitersShareOneSlot`, `TestLeaderCancelDoesNotFailWaiters` | |
+| 4 Peers before origin | B4, B5 | `TestFetchOriginThenPeer`, `TestFetchFallsBackFromUnreachablePeer` | `cluster-*`: a cold worker's fetch is all peer bytes, by its counters and the peer's |
+| 5 Delta only | B4, B5 | `TestFetchOnlyTheDelta` | `cluster-*`: fetched = predicted = the extender's missing bytes, and the cold worker ends holding the whole closure |
+| 6 Read-only store | B4, B5 | | `hoststore-*`, `cluster-*`: a pod's write to `/nix/store` fails |
+| 7 GC safety | B4, B5 | `TestPodRootsKeepSharedPaths`, `TestRunningCollectionKeepsPathsCountedValid`, `TestReconcileDropsHoldsOnlyWhenNoFetchRuns` | `cluster-*`: roots keep hello through `nix-collect-garbage` until its pods go |
+| 8 Fallback | B5, B2 | `TestPrioritizeAgentTimeoutScoresZero`, `TestFailedAgentScoresAsColdNode`, `TestPrioritizeBadAgentRepliesScoreZero`; B2: `TestRefreshKeepsGoingPastATagThatFails`, `TestLayerScoreOfAnUnknownImageIsZero` | `cluster-*`: with the extender scaled to 0, a k3snix pod still schedules |
+| 9 Resource fit | B5, B2 | `TestFilterPassesNodesThrough`, `TestLoadedWarmNodeLosesOnSmallClosure`, `TestBurstSpreadsOffTheWarmNode`; B2: `TestScoreWeighsTheLayerShareByTheNodesLoad` | `cluster-*`: a taint keeps a pod off the only warm node, and a burst of six does not pile onto it |
+| 10 Same software | B0 to B3 | `TestCheckRejectsImageThatDiffersFromManifest`, `TestCheckRejectsDifferentPathlessLayers` | `checks.comparison`: every image holds exactly its closure's paths plus the shared layer |
+| 11 Placement explained | B5 | `TestSkippedCycleTraceHasNoLoadFactor` | `cluster-*`: the placed node has the top logged score |
+
+Gates 1 to 7 are about the agent's delivery, which only the host-store arms
+use; the OCI arms get the runtime's own pull, checked by layer digest. Gates
+8, 9 and 11 are about a scorer: B5's extender, and for 8 and 9 B2's plugin.
+Every arm also runs churn once through `hack/harness.py`, and every pod must
+become Ready: `cluster-*` for B0, B1, B2, B4 and B5, `p2p` for B3.
+
+Passes, one row each. A failing gate is a bug to fix before the measured
+runs, not a data point.
+
+| Date | Commit | Test | Result |
+|---|---|---|---|
+| 2026-12-21 | b080bc5 | `goTests`, `comparison` | pass |
+| 2026-12-21 | b080bc5 | `p2p` (B3) | pass |
+| 2026-12-21 | b080bc5 | `hoststore-containerd`, `hoststore-docker`, `agent-nix` | pass |
+| 2026-12-21 | 6d825ac | `cluster-containerd` (B0, B1, B2, B4, B5) | pass |
+| 2026-12-21 | 6d825ac | `cluster-docker` (B0, B1, B2, B4, B5) | pass; burst: warm node damped after the first replica, 1 of 6 on it |
+| 2026-12-21 | 6d825ac | k3d smoke (`hack/test k3d`) | pass |
+
 ## Run plan
 
 - `local`: every arm and runtime once, as a correctness pass. For the
@@ -394,6 +442,21 @@ an image from its peer while the registry is stopped.
   It shows how much of `k3snix`'s result depends on the byte scale (#101).
 - `gcp`: as `netcup`, plus a bandwidth sweep (0 to 30 Mbps with `tc`, matching
   the paper's range) on the churn and sharing scenarios.
+
+  The sweep sets `shaped_mbps` in the cluster file, one value per campaign
+  (#65). Before every run, after the store state is seeded, `hack/harness.py`
+  runs `k3snix-shape` (`nix/shape.nix`) on every node: a `tc` token bucket
+  on the private interface's egress at that rate, so every link between two
+  nodes (peers, origin, registry, pod traffic) is held to it both ways. It
+  reads the limit back from every node and stops if one differs, and with
+  `shaped_mbps` null it removes any limit left over, so a result never
+  records a limit that was not in force. A limit must be above 0, since
+  0 Mbit/s carries nothing: the sweep's low end is its smallest positive
+  rate. A campaign removes the limit when it ends; a single `run` leaves it.
+  The limit is on the whole private interface, so the k3s control plane,
+  the kubelet and the harness's polling share the shaped link. At the low
+  end of the sweep this can stretch timings beyond the workload's own
+  transfers, and low-bandwidth results should be read with that in mind.
 
 The report presents crossover charts explained by byte counters, not a single
 speedup figure.

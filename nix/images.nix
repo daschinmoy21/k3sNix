@@ -15,11 +15,14 @@
 # ownership are the same and only the layering differs:
 #   fine   one layer per store path (no closure exceeds maxLayers)
 #   coarse every store path in one layer, an explicitly flattened image
-{ pkgs }:
+{
+  pkgs,
+  # label -> root; the CI fixtures, or the bench workloads (#64).
+  workloads ? import ./workloads.nix { inherit pkgs; },
+}:
 
 let
   lib = pkgs.lib;
-  workloads = import ./workloads.nix { inherit pkgs; };
 
   # Waits until killed. Static and stripped, so it references no store path.
   sleep = pkgs.pkgsStatic.runCommandCC "k3snix-sleep" { } ''

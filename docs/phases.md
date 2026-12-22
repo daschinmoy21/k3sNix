@@ -79,10 +79,13 @@ weight: it is `-loaded-factor` (0.25) when the node's CPU use is at least
 memory use is reported and traced but not scored. Agents sample CPU and memory use from
 `/proc` and report them in `missing_bytes` replies; a node that reports none
 counts as unloaded. The scale and factor are starting points, to be tuned
-from the Week 5 runs. `deploy/30-extender.yaml` runs `-scale-bytes=0`
-(held share for every closure, #101), so there replicas of a small closure
-are kept off a hot node by the load factor and by the extender's recent
-window (#63), not by the byte scale.
+from the Week 5 runs. A burst arrives before any CPU sample rises, so the
+load factor alone let six replicas pile onto the warm node in the VM
+cluster; a node ranked top for a closure in the last `-recent-window` (10 s)
+now scores as cold for it, and the trace marks it `recent` (#63).
+`deploy/30-extender.yaml` runs `-scale-bytes=0` (held share for every
+closure, #101), so there replicas of a small closure are kept off a hot node
+by the load factor and by that recent window, not by the byte scale.
 
 A pod's closure comes from the catalog by its `k3snix.io/root` annotation.
 The k3d smoke checks the placement against the extender's trace, the
@@ -139,8 +142,12 @@ container posts `{"root", "pod_uid"}` to the node agent's `/v1/fetch`; after
 the fetch the agent links `-gcroots-dir/<pod uid>` to the closure root and
 removes the link once the pod's directory leaves `-kubelet-pods-dir`. On a
 `-materialize=dir` store `POST /v1/gc` deletes every catalog path no root
-needs; on a Nix node the roots sit under `/nix/var/nix/gcroots` and
-`nix-collect-garbage` honours them. A fetch first realises the paths the node
+needs. While a fetch runs it answers 503 with `Retry-After` rather than wait
+and stall the fetches behind it (#94), so under steady fetch load a GC can be
+refused again and again: a caller that loops should retry after the given
+delay and give up after a bound, or collect between runs. On a Nix node the
+roots sit under `/nix/var/nix/gcroots` and `nix-collect-garbage` honours
+them. A fetch first realises the paths the node
 already has, which registers them as temporary roots, so a collection that is
 already running keeps them too, and any it deleted first are fetched again
 (#81). The k3d smoke covers containerd; the VM
@@ -181,7 +188,8 @@ Exit criteria for boxes 5 and 6, which close Phase 2:
 
 - [ ] Every backend produces a results-table row from one command on a pinned
       cluster
-- [ ] All correctness gates of spec.md section 7 pass
+- [x] All correctness gates of spec.md section 7 pass (record in
+      [evaluation.md](./evaluation.md#correctness-gates), #63)
 - [ ] The report contains crossover charts explained from byte counters rather
       than a single speedup percentage
 

@@ -2,12 +2,14 @@ package agent
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // brokenPeer proxies to an honest agent but breaks one part of the
@@ -227,4 +229,74 @@ func TestGCRefusedOnNixStore(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "nix-collect-garbage") {
 		t.Fatalf("gc on a nix store: %d %q, want 400 naming nix-collect-garbage", resp.StatusCode, body)
 	}
+}
+
+// #91: a peer that accepts connections and never answers costs a fetch one
+// narinfo timeout, not one per path. The fixture's three paths form a
+// chain, so they are fetched in three rounds.
+func TestFetchSkipsATimedOutPeerForTheRestOfTheFetch(t *testing.T) {
+	old := fetchNarinfoTimeout
+	fetchNarinfoTimeout = time.Second
+	t.Cleanup(func() { fetchNarinfoTimeout = old })
+
+	hole, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hole.Close() })
+	go func() {
+		var held []net.Conn
+		defer func() {
+			for _, c := range held {
+				c.Close()
+			}
+		}()
+		for {
+			c, err := hole.Accept()
+			if err != nil {
+				return
+			}
+			held = append(held, c)
+		}
+	}()
+
+	f := newFetchFixture(t)
+	_, origin := f.serve(t, f.origin, nil)
+	dir := t.TempDir()
+	n, srv := f.serve(t, dir, nil)
+	n.Origin = origin.URL
+	n.Peers = []string{"http://" + hole.Addr().String()}
+	start := time.Now()
+	code, r, raw := postFetch(t, srv.URL, `{"label":"app"}`)
+	took := time.Since(start)
+	if code != http.StatusOK || r.OriginBytes != f.totalBytes() {
+		t.Fatalf("fetch status %d: %s", code, raw)
+	}
+	if took >= 2*fetchNarinfoTimeout {
+		t.Fatalf("fetch took %v, want about one %v timeout for the dead peer", took, fetchNarinfoTimeout)
+	}
+	f.assertSameNARs(t, dir)
+}
+
+// #92: without -gcroots-dir no pod holds a root, so a GC would delete every
+// path the store holds. It is refused and removes nothing.
+func TestGCRefusedWithoutRootsDir(t *testing.T) {
+	f := newFetchFixture(t)
+	_, origin := f.serve(t, f.origin, nil)
+	dir := t.TempDir()
+	n, srv := f.serve(t, dir, nil)
+	n.Origin = origin.URL
+	if code, _, raw := postFetch(t, srv.URL, `{"label":"app"}`); code != http.StatusOK {
+		t.Fatalf("fetch: %d %s", code, raw)
+	}
+	resp, err := http.Post(srv.URL+"/v1/gc", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "-gcroots-dir") {
+		t.Fatalf("gc without -gcroots-dir: %d %q, want 400 naming -gcroots-dir", resp.StatusCode, body)
+	}
+	f.assertSameNARs(t, dir)
 }

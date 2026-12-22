@@ -5,8 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
+
+	"k3snix/internal/nixbase32"
 )
 
 type Path struct {
@@ -36,10 +39,44 @@ func Parse(data []byte) (Closure, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return Closure{}, fmt.Errorf("parse closure: %w", err)
 	}
+	parse := parsePathInfo
 	if isProjectDoc(raw) {
-		return parseProjectDoc(raw)
+		parse = parseProjectDoc
 	}
-	return parsePathInfo(raw)
+	c, err := parse(raw)
+	if err != nil {
+		return Closure{}, err
+	}
+	return c, checkNames(c)
+}
+
+// checkNames requires every store path the closure names to be
+// <32-character nix base32 hash>-<name>: the agent slices the hash out of
+// each, so a shorter name would crash it mid-fetch (#93).
+func checkNames(c Closure) error {
+	check := func(what, p string) error {
+		b := filepath.Base(p)
+		if len(b) < 34 || b[32] != '-' || !nixbase32.IsValid(b[:32]) {
+			return fmt.Errorf("parse closure %q: %s %q is not a store path (<32-char nix base32 hash>-<name>)", c.Label, what, p)
+		}
+		return nil
+	}
+	if c.Root != "" {
+		if err := check("root", c.Root); err != nil {
+			return err
+		}
+	}
+	for _, p := range c.Paths {
+		if err := check("path", p.Path); err != nil {
+			return err
+		}
+		for _, r := range p.References {
+			if err := check("reference of "+p.Path, r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func isProjectDoc(raw map[string]json.RawMessage) bool {

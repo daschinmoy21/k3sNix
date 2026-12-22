@@ -40,7 +40,9 @@ LRScheduler (deploy/):
   {"name", "runtime" (containerd|docker), "workloads" (bench|ci),
    "registry" (host:port), "catalog" (directory of <label>.json manifests),
    "rtt_ms", "bandwidth_mbps" (measured; null only for the "local" test
-   cluster), "shaped_mbps" (null: unshaped),
+   cluster), "shaped_mbps" (the tc limit every node's private interface
+   gets before each run, k3snix-shape; null: unshaped, and any limit left
+   from an earlier run is removed),
    "nodes": [{"name" (the Kubernetes node name), "ssh" (user@host), "cpus", "memory_mib",
               "worker" (true: runs workload pods)}]}
 kubectl uses the usual KUBECONFIG. Byte counts come from each host-store
@@ -54,6 +56,7 @@ import json
 import os
 import queue
 import random
+import re
 import shlex
 import subprocess
 import sys
@@ -74,6 +77,9 @@ SCHEDULER = {"k3snix": "k3snix", "default-hoststore": "default-scheduler",
 ARMS_ON = {"hoststore": set(SCHEDULER) - {P2P}, "oci": {"vanilla", "lrscheduler"}, "p2p": {P2P}}
 LABEL = "k3snix.io/bench"
 POLL_S = 0.25
+# internal/extender DefaultRecentWindow: the extender's -recent-window when
+# its deployment does not set it.
+EXTENDER_DEFAULT_RECENT_WINDOW_S = 10
 IMAGE_SYNC_S = 120  # the kubelet lists images every ~30 s and writes them within ~10 s
 
 
@@ -313,6 +319,62 @@ def reset(cluster, kind):
     # A restarted agent forgets the paths it held, and its NAR cache.
     cluster.kubectl(["-n", "k3snix", "rollout", "restart", "ds/k3snix-agent"])
     cluster.kubectl(["-n", "k3snix", "rollout", "status", "ds/k3snix-agent", "--timeout=300s"])
+    # The extender scores a node it ranked top for a closure as cold for
+    # -recent-window; outwait it, so no mark from the last run damps this one.
+    window = extender_arg(cluster, "recent-window")
+    time.sleep(EXTENDER_DEFAULT_RECENT_WINDOW_S if window is None else go_duration_s(window))
+
+
+def extender_arg(cluster, flag):
+    """The value the deployed k3snix extender gets for -flag, or None when
+    its deployment leaves the flag at its default."""
+    dep = json.loads(cluster.kubectl(["-n", "k3snix", "get", "deploy", "k3snix-extender", "-o", "json"]))
+    args = dep["spec"]["template"]["spec"]["containers"][0].get("args", [])
+    for i, a in enumerate(args):
+        name, eq, value = a.lstrip("-").partition("=")
+        if a.startswith("-") and name == flag:
+            if not eq and i + 1 == len(args):
+                raise ValueError(f"k3snix-extender: -{flag} is the last argument and has no value")
+            return value if eq else args[i + 1]
+    return None
+
+
+GO_UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+
+
+def go_duration_s(s):
+    """Seconds in a Go flag.Duration value such as 10s, 1m30s or 0."""
+    if s == "0":
+        return 0.0
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", s)
+    if not parts or "".join(n + u for n, u in parts) != s:
+        raise ValueError(f"not a Go duration: {s!r}")
+    return sum(float(n) * GO_UNITS[u] for n, u in parts)
+
+
+def shape(cluster):
+    """Set every node's tc limit to the cluster file's shaped_mbps, or clear
+    it, and read it back, so the result records the limit in force."""
+    want = cluster.spec["shaped_mbps"]
+    arg = "off" if want is None else str(want)
+    for n in cluster.spec["nodes"]:
+        cluster.node_exec(n, shlex.join(["k3snix-shape", arg]))
+        got = cluster.node_exec(n, "k3snix-shape show").strip()
+        ok = got == "off" if want is None else got != "off" and abs(float(got) - want) <= 1e-3 * want
+        if not ok:
+            raise RuntimeError(f"{n['name']}: tc limit is {got}, want {arg}")
+
+
+def unshape(cluster):
+    """Clear every node's tc limit; returns how many nodes it failed on."""
+    failed = 0
+    for n in cluster.spec["nodes"]:
+        try:
+            cluster.node_exec(n, "k3snix-shape off")
+        except Exception as e:  # one unreachable node must not leave the rest shaped
+            failed += 1
+            print(f"FAILED to clear the tc limit on {n['name']}: {e}", file=sys.stderr, flush=True)
+    return failed
 
 
 def seed_state(cluster, arm, granularity, scenario, state, seed, run_id):
@@ -371,6 +433,8 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
     try:
         reset(cluster, kind)
         seed_state(cluster, arm, granularity, scenario, state, seed, run_id)
+        # After seeding, which need not crawl at the sweep's rates.
+        shape(cluster)
         snaps = os.path.join(out, "snapshots", run_id)
         os.makedirs(snaps, exist_ok=True)
         want = {}
@@ -432,15 +496,8 @@ EXTENDER_DEFAULT_SCALE_BYTES = 256 << 20
 def extender_scale_bytes(cluster):
     """The -scale-bytes of the deployed k3snix extender (#101): 0 is
     held-share scoring, the rule of the offline model and the VM test."""
-    dep = json.loads(cluster.kubectl(["-n", "k3snix", "get", "deploy", "k3snix-extender", "-o", "json"]))
-    args = dep["spec"]["template"]["spec"]["containers"][0].get("args", [])
-    for i, a in enumerate(args):
-        flag, eq, value = a.lstrip("-").partition("=")
-        if a.startswith("-") and flag == "scale-bytes":
-            if not eq and i + 1 == len(args):
-                raise ValueError("k3snix-extender: -scale-bytes is the last argument and has no value")
-            return int(value if eq else args[i + 1])
-    return EXTENDER_DEFAULT_SCALE_BYTES
+    value = extender_arg(cluster, "scale-bytes")
+    return EXTENDER_DEFAULT_SCALE_BYTES if value is None else int(value)
 
 
 def _commit():
@@ -485,14 +542,18 @@ def main(argv=None):
     if not runs:
         p.error(f"no --arm runs on this {kind} cluster on {cluster.spec['runtime']}")
     failed = 0
-    for arm, g, scenario, rep in runs:
-        state = a.store_state if scenario == "burst" else None
-        try:
-            print(run(cluster, arm, g, scenario, a.seed * 1000 + rep, rep, state, a.gap, a.replicas,
-                      a.out, a.timeout), flush=True)
-        except Exception as e:  # one failed run does not stop the campaign
-            failed += 1
-            print(f"FAILED {arm} {g} {scenario} r{rep}: {e}", file=sys.stderr, flush=True)
+    try:
+        for arm, g, scenario, rep in runs:
+            state = a.store_state if scenario == "burst" else None
+            try:
+                print(run(cluster, arm, g, scenario, a.seed * 1000 + rep, rep, state, a.gap, a.replicas,
+                          a.out, a.timeout), flush=True)
+            except Exception as e:  # one failed run does not stop the campaign
+                failed += 1
+                print(f"FAILED {arm} {g} {scenario} r{rep}: {e}", file=sys.stderr, flush=True)
+    finally:
+        if cluster.spec["shaped_mbps"] is not None:
+            failed += unshape(cluster)
     return 1 if failed else 0
 
 

@@ -46,6 +46,7 @@ func main() {
 		loadEvery  = flag.Duration("load-interval", 5*time.Second, "how often node CPU and memory use are sampled for missing_bytes replies; 0 disables")
 		rootsDir   = flag.String("gcroots-dir", "", "directory of per-pod GC roots (under /nix/var/nix/gcroots with -materialize=nix)")
 		podsDir    = flag.String("kubelet-pods-dir", "", "the kubelet's pod directory; roots of pods missing from it are removed")
+		podUID     = flag.String("pod-uid", os.Getenv("POD_UID"), "this agent's own pod UID (default $POD_UID); roots are only removed while -kubelet-pods-dir holds it")
 		reconcile  = flag.Duration("gcroots-interval", 10*time.Second, "how often roots of deleted pods are removed")
 	)
 	flag.Parse()
@@ -92,7 +93,16 @@ func main() {
 	switch *material {
 	case "":
 	case "dir":
-		s.Materializer = agent.DirMaterializer{Dir: *store}
+		d := agent.DirMaterializer{Dir: *store}
+		stale, err := d.RemoveStale()
+		if len(stale) > 0 {
+			log.Printf("removed %d restores an earlier agent left unfinished: %v", len(stale), stale)
+		}
+		if err != nil {
+			// A leftover only wastes disk; not starting would be worse.
+			log.Printf("warning: remove stale restores: %v", err)
+		}
+		s.Materializer = d
 	case "nix":
 		s.Materializer = agent.NixMaterializer{StoreDir: s.NixStoreDir}
 	default:
@@ -111,6 +121,10 @@ func main() {
 	}
 	s.RootsDir = *rootsDir
 	s.PodsDir = *podsDir
+	s.SelfPodUID = *podUID
+	if *podsDir != "" && *podUID == "" {
+		log.Print("-kubelet-pods-dir without -pod-uid: a wrong pods dir would drop every pod root")
+	}
 	if *rootsDir != "" && *podsDir != "" {
 		go s.RunReconciler(*reconcile, nil)
 	}

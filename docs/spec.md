@@ -79,7 +79,10 @@ manifests from `exportReferencesGraph` on the pinned flake. A pod names its soft
   paths and bytes, the totals, and the node's CPU and memory use. The have-set
   is TTL-refreshed from the local store and never sent to the API server.
 - `/nix-cache-info`, `<hash>.narinfo`, `nar/<hash>.nar`: the Nix binary-cache
-  protocol for peers. Only complete NARs are served.
+  protocol for peers. Only complete NARs are served. A narinfo for a path the
+  catalog does not describe needs `nix-store`; without it (e.g. a
+  `-materialize=dir` agent image without Nix) the answer is 500, not empty
+  `References`. Catalog paths and `-catalog-only` agents are unaffected.
 - `POST /v1/fetch {root|id|label, pod_uid}`: installs the missing paths,
   trying peers first and the origin second. A NAR is checked against the
   catalog's `narHash` and `narSize` before it becomes a store path. A peer
@@ -109,6 +112,15 @@ score = round(10 × (1 − missing ÷ max(closure, scale)) × load)
   `-high-spread` is the spread of CPU use across the candidate nodes, while
   LRScheduler's h_STD is one node's CPU/memory imbalance, `|cpu − mem| / 2`
   (Eq. 11). Only CPU use is scored.
+- A node the extender ranked top for a closure in the last `-recent-window`
+  (10 s) scores as cold for that closure, so a burst's later replicas are left
+  to the balance plugins. The load factor alone cannot do this: a burst lands
+  before any CPU sample rises (#63). The trade-off: within the window a later
+  replica goes where the balance plugins send it, usually a node that fetches
+  the whole closure, which costs most for a large closure. The extender sees
+  scores, not bindings, so it marks every node tied for the top score,
+  including any the scheduler then passes over; such a node is damped for at
+  most one window without having received a pod.
 - If an agent times out, errors or sends an unusable reply, its node scores as
   cold. If the extender itself fails, default scheduling decides.
 - The scale and factors are starting points, tuned from the §6 runs and then

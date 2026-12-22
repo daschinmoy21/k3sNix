@@ -27,9 +27,14 @@ import (
 // podUID matches a Kubernetes UID: hex digits and dashes.
 var podUID = regexp.MustCompile(`^[0-9a-f-]{1,64}$`)
 
+// errRootConflict: the pod already roots another closure. Moving the root
+// would leave the first closure unprotected while the pod runs (#97).
+var errRootConflict = errors.New("pod already roots another closure")
+
 // addRoot points RootsDir/uid at the closure's root path, atomically. The
 // link names the path under the host's store directory, since Nix on the
-// host is what reads the roots.
+// host is what reads the roots. A pod roots one closure: the same one again
+// is a no-op, another is errRootConflict.
 func (s *Server) addRoot(uid string, c closure.Closure) error {
 	if s.RootsDir == "" {
 		return errors.New("pod roots are disabled (no -gcroots-dir)")
@@ -47,12 +52,20 @@ func (s *Server) addRoot(uid string, c closure.Closure) error {
 		return err
 	}
 	target := filepath.Join(s.nixStoreDir(), filepath.Base(c.Root))
+	// One lock for the check and the rename, which also keeps two fetches
+	// for one pod off the shared temp link (#97).
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
+	link := filepath.Join(s.RootsDir, uid)
+	if old, err := os.Readlink(link); err == nil && old != target {
+		return fmt.Errorf("%w: pod %s roots %s, not %s", errRootConflict, uid, filepath.Base(old), filepath.Base(target))
+	}
 	tmp := filepath.Join(s.RootsDir, ".tmp-"+uid)
 	os.Remove(tmp)
 	if err := os.Symlink(target, tmp); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(s.RootsDir, uid))
+	return os.Rename(tmp, link)
 }
 
 // holdPrefix names the per-fetch root directories in RootsDir. The dot
@@ -124,6 +137,14 @@ func (s *Server) Reconcile() (int, error) {
 		// Without the kubelet directory every pod would look deleted.
 		return 0, fmt.Errorf("pods dir: %w", err)
 	}
+	if s.SelfPodUID != "" {
+		// A directory that exists but is not the one the kubelet uses
+		// would make every pod look deleted too.
+		if _, err := os.Stat(filepath.Join(s.PodsDir, s.SelfPodUID)); err != nil {
+			return 0, fmt.Errorf("pods dir %s does not hold this agent's own pod %s, so it is not the kubelet's live pod directory; removing no root: %w",
+				s.PodsDir, s.SelfPodUID, err)
+		}
+	}
 	// Holds a crashed agent left behind would keep their paths forever.
 	// With no fetch running, none is live.
 	if s.gcMu.TryLock() {
@@ -152,17 +173,27 @@ func (s *Server) Reconcile() (int, error) {
 	return removed, nil
 }
 
-// RunReconciler calls Reconcile every interval until stop is closed.
+// RunReconciler calls Reconcile every interval until stop is closed. A
+// failure is logged when its text changes, not on every tick.
 func (s *Server) RunReconciler(interval time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	last := ""
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
-			if _, err := s.Reconcile(); err != nil {
+			_, err := s.Reconcile()
+			switch {
+			case err != nil && err.Error() != last:
 				s.logError("roots", s.RootsDir, err)
+				last = err.Error()
+			case err == nil && last != "":
+				if s.Log != nil {
+					s.Log.Printf("roots: reconcile ok again")
+				}
+				last = ""
 			}
 		}
 	}
@@ -195,8 +226,20 @@ func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no catalog", http.StatusBadRequest)
 		return
 	}
+	// Without -gcroots-dir no pod can hold a root, so every catalog path
+	// would look dead, including those running pods use (#92).
+	if s.RootsDir == "" {
+		http.Error(w, "gc needs -gcroots-dir: without pod roots every catalog path looks unused", http.StatusBadRequest)
+		return
+	}
 	// No fetch runs while the live set is computed and paths are removed.
-	s.gcMu.Lock()
+	// TryLock, not Lock: a waiting Lock would block every new fetch until
+	// the running ones finish (#94), so a GC during a fetch is refused.
+	if !s.gcMu.TryLock() {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "a fetch is running; retry the gc", http.StatusServiceUnavailable)
+		return
+	}
 	defer s.gcMu.Unlock()
 	roots, err := s.roots()
 	if err != nil {

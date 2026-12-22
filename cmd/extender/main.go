@@ -21,6 +21,7 @@ func main() {
 		highStd  = flag.Float64("high-spread", extender.DefaultHighSpread, "std dev of CPU use across nodes at which every score is scaled by -loaded-factor (LRScheduler h_STD)")
 		loaded   = flag.Float64("loaded-factor", extender.DefaultLoadedFactor, "score multiplier for a loaded node or an unbalanced cluster")
 	)
+	recent := flag.Duration("recent-window", extender.DefaultRecentWindow, "a node ranked top for a closure scores as cold for it this long, so a burst spreads; 0 turns it off")
 	flag.Parse()
 	if *catalog == "" {
 		log.Fatal("-catalog is required")
@@ -46,6 +47,7 @@ func main() {
 	s.AgentTimeout = *timeout
 	s.ScaleBytes = *scale
 	s.HighCPU, s.HighSpread, s.LoadedFactor = *highCPU, *highStd, *loaded
+	s.RecentWindow = *recent
 	srv := &http.Server{
 		Addr:              *listen,
 		Handler:           s.Handler(),
