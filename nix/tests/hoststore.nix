@@ -144,6 +144,7 @@ pkgs.testers.runNixOSTest {
         assert out == "Hello, world!", out
         r = init_reply("hello")
         assert r["fetched_bytes"] > 0 and r["fetched_bytes"] == r["predicted_bytes"], r
+        assert 0 < r["origin_wire_bytes"] < r["origin_bytes"], r  # gzip (#44)
         node.succeed(f"nix-store --verify-path {hello_root}")
 
     # The pinned coreutils is the one in the node's own system closure.

@@ -247,6 +247,9 @@ in
     systemd.services.docker-registry.serviceConfig = lib.mkIf cfg.serveRegistry {
       Restart = "on-failure";
       RestartSec = 2;
+      # The harness counts the OCI arms' bytes from the access log (#64), so
+      # journald must not drop lines in a burst.
+      LogRateLimitIntervalSec = 0;
     };
 
     # Pushes the images from their Nix-built archives on every boot; skopeo

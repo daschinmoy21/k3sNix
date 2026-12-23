@@ -107,6 +107,10 @@ func TestFetchGzipOriginThenPeer(t *testing.T) {
 	n1, srv1 := f.serve(t, dir1, nil)
 	n1.Origin = origin.URL
 	n1.Compression = "gzip" // and serves gzip to the next node
+	n1.DumpFunc = func(path string, w io.Writer) error {
+		t.Errorf("%s compressed again; the download should be served as it came", path)
+		return NARStoreDump(path, w)
+	}
 	code, r1, raw := postFetch(t, srv1.URL, `{"label":"app"}`)
 	if code != http.StatusOK {
 		t.Fatalf("fetch status %d: %s", code, raw)
@@ -144,6 +148,7 @@ func TestFetchGzipOriginThenPeer(t *testing.T) {
 }
 
 // A peer serving broken gzip is skipped and the origin serves the path.
+// A node that serves gzip itself neither keeps nor serves the broken bytes.
 func TestFetchFallsBackFromBrokenGzipPeers(t *testing.T) {
 	cases := []brokenPeer{
 		{name: "truncated gzip", nar: func(b []byte) []byte { return b[:len(b)/2] }, verifyFails: "3"},
@@ -160,7 +165,7 @@ func TestFetchFallsBackFromBrokenGzipPeers(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFetchFixture(t)
-			_, origin := f.serve(t, f.origin, nil)
+			originS, origin := f.serve(t, f.origin, nil)
 			honest, honestSrv := f.serve(t, f.origin, nil)
 			if tc.nar != nil {
 				honest.Compression = "gzip"
@@ -168,13 +173,23 @@ func TestFetchFallsBackFromBrokenGzipPeers(t *testing.T) {
 			peer := httptest.NewServer(tc.handler(honestSrv.URL))
 			t.Cleanup(peer.Close)
 
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
 			dir := t.TempDir()
 			n, srv := f.serve(t, dir, nil)
+			n.Compression = "gzip"
 			n.Origin = origin.URL
 			n.Peers = []string{peer.URL}
 			code, r, raw := postFetch(t, srv.URL, `{"label":"app"}`)
 			if code != http.StatusOK {
 				t.Fatalf("fetch status %d: %s", code, raw)
+			}
+			// The origin serves uncompressed, so nothing is worth keeping: the
+			// only temp files left are the serving agents' own dumps.
+			dumps := func(s *Server) int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.dumps) }
+			left, _ := filepath.Glob(filepath.Join(tmp, "k3snix-*"))
+			if dumps(n) != 0 || len(left) != dumps(originS)+dumps(honest) {
+				t.Fatalf("%d dumps kept, temp files %v", dumps(n), left)
 			}
 			if r.OriginBytes != f.totalBytes() || r.PeerBytes != 0 {
 				t.Fatalf("fetch %+v, want every byte from the origin", r)

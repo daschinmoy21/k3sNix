@@ -257,8 +257,8 @@ Per run and cluster:
 
 - predicted against actually fetched missing bytes (B4, B5);
 - cache-hit ratio;
-- CPU on the warmest node, and resource balance (standard deviation of node
-  utilisation, as in the LRScheduler paper);
+- CPU on the warmest node, and resource balance (standard deviation of the
+  workers' CPU use);
 - disk bytes in `/nix/store` against the runtime's image store.
 
 Every result records the cluster, node specs, measured RTT and bandwidth

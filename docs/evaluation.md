@@ -270,6 +270,27 @@ Rules:
   and records the median RTT and the lowest bandwidth in the cluster file,
   which is also the harness's. The API server listens only privately;
   `tunnel` forwards it to `localhost:6443` for `kubectl` and the harness.
+  `deploy` applies the manifests of `deploy/` that the cluster's arm needs,
+  so run it after `install` and after every `switch`; the nodes carry the
+  images. The origin runs on the server, next to the registry, so host-store
+  and OCI bytes leave the same machine. Origin and agents serve gzip, the
+  codec of the registry's layers (#44). The origin compresses every package
+  when it starts and keeps it, as the registry holds its layers compressed.
+  An agent keeps the compressed copy of each package it fetched and serves
+  that to peers, as containerd does with the layers it pulled. Only a package
+  it did not fetch, one from the node's own system, is compressed when a peer
+  first asks for it. The agent runs on the workers only:
+  on the server it would find the origin's closures in its own store and
+  serve them as peer bytes.
+  Rerunning `install` after an interrupted run skips the nodes that
+  finished and installs a node left in the kexec installer as root.
+
+  First GCP cluster (2026-12-23): one server and three workers,
+  `n2-standard-4` (4 vCPU, 15992 MiB) in `us-central1-a`. RTT over the
+  internal network was 0.25 to 0.32 ms per pair (median 0.302 ms), and
+  iperf3 gave 9.41 to 9.60 Gbit/s per pair (lowest 9411.6 Mbps). The VPC is
+  not the bottleneck at these speeds, so the sweep's `tc` limit decides the
+  bandwidth a run sees.
 - At least one server and three workers per cluster (the paper used one and
   four).
 - The agent (9860), origin, and registry listen only on the private network.
@@ -317,9 +338,39 @@ Per run, per pod:
 
 Per run, per cluster:
 
-- resource balance (standard deviation of node utilisation), as in the paper
-- CPU on the warmest node
-- predicted against actually fetched missing bytes (k3snix arms)
+- resource balance, and CPU on the warmest node
+- predicted against actually fetched missing bytes (host-store arms)
+- cache-hit ratio
+
+How `hack/harness.py` gets them (#64):
+
+- **An OCI pod's bytes** come from the registry's access log on the server,
+  read from a journal cursor taken just before the first pod: the layer and
+  config blobs each node was sent, matched to the pod by node and image.
+  Manifests are left out, as narinfos are for the host store. Pods of one
+  image on one node share one pull, which counts for the first of them.
+- **B3's peer bytes** are the blobs a node's containerd gained during the
+  run less what the registry sent it. Only the registry logs its transfers,
+  so this is a difference, not a counter.
+- The run fails instead of recording too few bytes: if a node that lacked an
+  image shows no transfer of it, or if the registry sent layers to a node
+  that ran no pod of that image.
+- **`local_hits`** counts store paths on the host-store arms and image layers
+  on the OCI arms, so compare arms by `cache_hit_ratio`: the share of the
+  bytes the run's pods needed that was already on their node. It is in NAR
+  bytes on the host-store arms and compressed bytes on the OCI arms.
+- **`predicted_bytes`** is each agent's missing-bytes answer when the pod's
+  fetch starts, and `fetched_bytes` the NAR bytes it then downloaded. They
+  differ only when two pods fetch one path at once.
+- **`warmest_cpu`** is the highest, and `balance_std` the population standard
+  deviation, of the workers' CPU use from `/proc/stat` between just before
+  the first pod and the end of the run. This is not LRScheduler's `h_STD`,
+  which is one node's CPU and memory imbalance.
+- **`store_bytes`** and **`image_store_bytes`** are the disk bytes the
+  workers gained from the reset to the end of the run, so the seeded state
+  counts: workload paths in `/nix/store`, and the runtime's whole directory.
+  The latter holds the pulled layers of the OCI arms and, in the agent's
+  container, the compressed packages it keeps for peers.
 
 Every result records the cluster, node specs, measured RTT and bandwidth
 between nodes, runtime, arm, image granularity, scenario, and the git commit.
@@ -391,9 +442,7 @@ closure fetched by the agent; OCI pods run `/k3snix-sleep` from their own
 image. Each pod is timed from just before its request; pods due together, as
 in a burst, go in one request so they reach the scheduler at once. Changes are
 stamped as a `kubectl get -w` stream delivers them (the VM tests, which reach
-the API through the test driver, poll instead). Byte counts come from the host-store pods' fetch replies; the OCI
-arms' bytes and the cluster metrics stay null until #64 attributes the
-registry's transfers. `nix build .#tests.cluster-containerd -L` (and
+the API through the test driver, poll instead). `nix build .#tests.cluster-containerd -L` (and
 `-docker`) runs churn once on every arm with the CI fixtures, and
 `nix build .#tests.p2p -L` runs it on B3, after checking that a worker pulls
 an image from its peer while the registry is stopped.

@@ -1,13 +1,13 @@
 # Comparison evidence
 
-These files preserve the 2026-10-21 local byte experiment described in
-[comparison.md](../comparison.md). They do not measure startup time or
+These files preserve the local byte experiments described in
+[comparison.md](../comparison.md), run on 2026-10-21 except
+`compare-live.tsv`, rerun with gzip on 2026-12-23. They do not measure startup time or
 execution across multiple physical machines.
 
-- `compare-live.tsv`: 24 Nix copies and 48 Docker pulls. Its historical
-  `model raw`, `live raw`, and `units` fields count workload content only;
-  `live wire` counts every payload layer, including the shared path-less
-  layer when absent. Future script headers name these scopes explicitly.
+- `compare-live.tsv`: 24 Nix copies and 48 Docker pulls, gzip on both sides.
+  The `content` columns count workload content only; `live whole-image wire`
+  counts every payload layer, including the shared path-less layer when absent.
 - `k3s-docker-live.tsv`: 48 k3snix-rule decisions, 96 default-scheduler
   decisions, and 48 pinned Docker costs. Both OCI byte columns include
   path-less overhead. Each free decision has the same cost as the pinned

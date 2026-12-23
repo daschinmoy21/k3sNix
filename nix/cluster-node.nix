@@ -9,11 +9,16 @@
   lib,
   pkgs,
   modulesPath,
+  # { k3snix, images, catalogs }, passed by the flake's
+  # nixosModules.cluster-node.
+  k3snixComponents,
   ...
 }:
 let
   cfg = config.k3snix.cluster;
+  node = config.k3snix.node;
   netcup = cfg.provider == "netcup";
+  manifests = "${k3snixComponents.catalogs.${node.workloads}}/manifests";
   peer = lib.types.submodule {
     options = {
       publicKey = lib.mkOption { type = lib.types.str; };
@@ -116,7 +121,11 @@ in
 
     # eth0 on both providers, whatever the NIC; addresses from DHCP.
     networking.usePredictableInterfaceNames = false;
-    networking.useDHCP = true;
+    # On eth0 only: on every interface, dhcpcd gives flannel.1 a link-local
+    # address whose 169.254.0.0/16 route swallows GCP's DNS server,
+    # 169.254.169.254.
+    networking.useDHCP = false;
+    networking.interfaces.eth0.useDHCP = true;
 
     services.openssh = {
       enable = true;
@@ -147,7 +156,57 @@ in
     # hack/provision.py measure: ping and iperf3 between nodes, on the
     # private network only.
     environment.systemPackages = [ pkgs.iperf3 ];
-    networking.firewall.interfaces.${config.k3snix.node.privateInterface}.allowedTCPPorts = [ 5201 ];
+    networking.firewall.interfaces.${node.privateInterface}.allowedTCPPorts = [
+      5201
+    ]
+    ++ lib.optional (node.role == "server") 9877;
+
+    # The images deploy/ runs with imagePullPolicy: Never. K3s imports
+    # services.k3s.images into its own containerd only.
+    services.k3s.images = lib.mkIf (node.runtime == "containerd") k3snixComponents.images;
+    systemd.services.k3snix-images = lib.mkIf (node.runtime == "docker") {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "docker.service" ];
+      requires = [ "docker.service" ];
+      serviceConfig.Type = "oneshot";
+      serviceConfig.RemainAfterExit = true;
+      path = [ pkgs.docker ];
+      script = lib.concatMapStrings (i: "docker load -i ${i}\n") k3snixComponents.images;
+    };
+
+    # The origin, next to the registry, so host-store and OCI bytes leave
+    # the same machine. The catalog references every path it describes, so
+    # they are in the server's system closure: a reset keeps them. No agent
+    # may run here, or it would serve them as peer bytes (provision.py
+    # deploy).
+    #
+    # It serves gzip, as the registry does (#44), and has every NAR
+    # compressed before it counts as started, then keeps them: the registry's
+    # layers are compressed beforehand too, and a run must not be slower
+    # because the origin sat idle before it.
+    systemd.services.k3snix-origin = lib.mkIf (node.role == "server") {
+      wantedBy = [ "multi-user.target" ];
+      path = [ pkgs.nix ];
+      serviceConfig = {
+        ExecStart = "${k3snixComponents.k3snix}/bin/k3snix-agent -listen=${node.nodeIP}:9877 -store=/nix/store -catalog=${manifests} -catalog-only -nar-compression=gzip -dump-ttl=87600h";
+        ExecStartPost = pkgs.writeShellScript "k3snix-origin-warm" ''
+          set -euo pipefail
+          ${pkgs.jq}/bin/jq -r '.paths[].path | ltrimstr("/nix/store/")[:32]' ${manifests}/*.json |
+            ${pkgs.coreutils}/bin/sort -u |
+            ${pkgs.findutils}/bin/xargs -P4 -I{} ${pkgs.curl}/bin/curl -sSf \
+              --retry 30 --retry-all-errors --retry-delay 1 -o /dev/null \
+              "http://${node.nodeIP}:9877/nar/{}.nar.gz"
+        '';
+        # Its own /tmp: systemd empties the shared one of files unused for 10
+        # days, which the origin would still count as cached, and this one
+        # goes when the service stops.
+        PrivateTmp = true;
+        TimeoutStartSec = "15min";
+        # As the registry: it can start before nodeIP is on the interface.
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+    };
 
     # The machines are reinstalled, never upgraded in place.
     system.stateVersion = lib.trivial.release;

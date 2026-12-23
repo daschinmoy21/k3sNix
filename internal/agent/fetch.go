@@ -529,7 +529,7 @@ func (s *Server) fetchFrom(ctx context.Context, base string, p closure.Path, byP
 		return 0, 0, 1, fmt.Errorf("narinfo URL %q is not a relative path", url)
 	}
 
-	f, wire, err := s.downloadNAR(ctx, base+"/"+url, p, compression)
+	f, gz, wire, err := s.downloadNAR(ctx, base+"/"+url, p, compression)
 	if err != nil {
 		return 0, 0, 2, err
 	}
@@ -538,7 +538,13 @@ func (s *Server) fetchFrom(ctx context.Context, base string, p closure.Path, byP
 		os.Remove(f.Name())
 	}()
 	if err := s.Materializer.Materialize(p, f, byPath); err != nil {
+		if gz != "" {
+			os.Remove(gz)
+		}
 		return 0, 0, 2, fmt.Errorf("materialize: %w", err)
+	}
+	if gz != "" {
+		s.adoptDump(p, gz, wire)
 	}
 	return int64(p.NarSize), wire, 2, nil
 }
@@ -604,51 +610,74 @@ func readNAR(body io.Reader, compression string, w io.Writer, size int64, want, 
 // downloadNAR streams url into a temp file, decompressing it as compression
 // says, and checks the NAR's size and SHA-256 against the catalog entry. The
 // file is removed unless it verifies. It also returns the bytes read off the
-// wire.
-func (s *Server) downloadNAR(ctx context.Context, url string, p closure.Path, compression string) (*os.File, int64, error) {
+// wire and, when this agent serves the codec it came in, the name of a second
+// temp file that holds the download as it arrived.
+func (s *Server) downloadNAR(ctx context.Context, url string, p closure.Path, compression string) (*os.File, string, int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, fetchNARTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, originMaxBody))
-		return nil, 0, fmt.Errorf("NAR: unexpected status %d", resp.StatusCode)
+		return nil, "", 0, fmt.Errorf("NAR: unexpected status %d", resp.StatusCode)
 	}
 	if err := os.MkdirAll(os.TempDir(), 0o700); err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	f, err := os.CreateTemp("", "k3snix-fetch-")
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
+	var keep *os.File
 	ok := false
 	defer func() {
-		if !ok {
-			f.Close()
-			os.Remove(f.Name())
+		if ok {
+			return
+		}
+		f.Close()
+		os.Remove(f.Name())
+		if keep != nil {
+			keep.Close()
+			os.Remove(keep.Name())
 		}
 	}()
-	wire, bad, err := readNAR(resp.Body, compression, f, int64(p.NarSize), p.NarHashNix32(), "catalog")
+	body := io.Reader(resp.Body)
+	if s.gzipped() && compression == "gzip" {
+		if keep, err = os.CreateTemp("", gzipDumpPattern); err != nil {
+			return nil, "", 0, err
+		}
+		// Gzip adds well under 1% to a NAR it cannot shrink. A peer that
+		// sends more, say endless empty members, must not fill the disk.
+		body = io.TeeReader(io.LimitReader(body, int64(p.NarSize+p.NarSize/100)+4096), keep)
+	}
+	wire, bad, err := readNAR(body, compression, f, int64(p.NarSize), p.NarHashNix32(), "catalog")
 	if err != nil {
 		if bad {
 			s.mu.Lock()
 			s.fetchVerifyFails++
 			s.mu.Unlock()
 		}
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
+	}
+	gz := ""
+	if keep != nil {
+		if err := keep.Close(); err != nil {
+			return nil, "", 0, err
+		}
+		gz = keep.Name()
 	}
 	ok = true
-	return f, wire, nil
+	return f, gz, wire, nil
 }
 
 // getSmall GETs a small document. A 404 is errNotServed.

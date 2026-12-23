@@ -172,8 +172,11 @@ type dumpResult struct {
 	hash string // nix base32 of the SHA-256 over the NAR bytes
 
 	fileSize int64  // size of file
-	fileHash string // nix base32 of the SHA-256 over file
+	fileHash string // nix base32 of the SHA-256 over file; empty if adopted
 }
+
+// gzipDumpPattern names the temp files that hold compressed dumps.
+const gzipDumpPattern = "k3snix-nar-gz-"
 
 type dumpCall struct {
 	done chan struct{}
@@ -734,40 +737,41 @@ func (s *Server) dumpOnce(path string) (dumpResult, error) {
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return dumpResult{}, err
 	}
+	if s.gzipped() {
+		// The NAR file is removed on return; only the compressed one is kept.
+		return gzipDump(tmp)
+	}
 	h := sha256.New()
 	size, err := io.Copy(h, tmp)
 	if err != nil {
 		return dumpResult{}, err
 	}
-	res := dumpResult{file: name, size: size, hash: nixbase32.EncodeToString(h.Sum(nil))}
-	res.fileSize, res.fileHash = res.size, res.hash
-	if s.gzipped() {
-		// The NAR file is removed on return; only the compressed one is kept.
-		return gzipDump(tmp, res)
-	}
 	kept = true
-	return res, nil
+	hash := nixbase32.EncodeToString(h.Sum(nil))
+	return dumpResult{file: name, size: size, hash: hash, fileSize: size, fileHash: hash}, nil
 }
 
-// gzipDump compresses the NAR in nar into a new temp file and returns res
-// describing it. The temp file is removed unless compression succeeds.
-func gzipDump(nar *os.File, res dumpResult) (dumpResult, error) {
-	if _, err := nar.Seek(0, io.SeekStart); err != nil {
-		return dumpResult{}, err
-	}
-	out, err := os.CreateTemp("", "k3snix-nar-gz-")
+// gzipWriters reuses compressors: each allocates about 1 MB.
+var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+
+// gzipDump compresses nar into a new temp file and describes both. The temp
+// file is removed unless compression succeeds.
+func gzipDump(nar io.Reader) (dumpResult, error) {
+	out, err := os.CreateTemp("", gzipDumpPattern)
 	if err != nil {
 		return dumpResult{}, err
 	}
-	h := sha256.New()
-	zw := gzip.NewWriter(io.MultiWriter(out, h))
-	_, err = io.Copy(zw, nar)
+	h, fh := sha256.New(), sha256.New()
+	zw := gzipWriters.Get().(*gzip.Writer)
+	defer gzipWriters.Put(zw)
+	zw.Reset(io.MultiWriter(out, fh))
+	size, err := io.Copy(io.MultiWriter(zw, h), nar)
 	if cerr := zw.Close(); err == nil {
 		err = cerr
 	}
-	var size int64
+	var fileSize int64
 	if err == nil {
-		size, err = out.Seek(0, io.SeekCurrent)
+		fileSize, err = out.Seek(0, io.SeekCurrent)
 	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
@@ -776,8 +780,31 @@ func gzipDump(nar *os.File, res dumpResult) (dumpResult, error) {
 		os.Remove(out.Name())
 		return dumpResult{}, fmt.Errorf("gzip NAR: %w", err)
 	}
-	res.file, res.fileSize, res.fileHash = out.Name(), size, nixbase32.EncodeToString(h.Sum(nil))
-	return res, nil
+	return dumpResult{
+		file: out.Name(), size: size, hash: nixbase32.EncodeToString(h.Sum(nil)),
+		fileSize: fileSize, fileHash: nixbase32.EncodeToString(fh.Sum(nil)),
+	}, nil
+}
+
+// adoptDump caches file, the gzip download p was installed from, as p's
+// finished dump. The next node to ask for p is then served at once, as
+// containerd serves the layer blobs it pulled, instead of waiting for the
+// same NAR to be compressed again.
+func (s *Server) adoptDump(p closure.Path, file string, fileSize int64) {
+	c := &dumpCall{done: make(chan struct{}), used: time.Now(), res: dumpResult{
+		file: file, size: int64(p.NarSize), hash: p.NarHashNix32(), fileSize: fileSize,
+	}}
+	close(c.done)
+	path := filepath.Join(s.Store.Dir, filepath.Base(p.Path))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.dumps[path]; ok {
+		os.Remove(file)
+		return
+	}
+	s.dumps[path] = c
+	s.dumpBytes += fileSize
+	s.evictLocked(c.used)
 }
 
 // references returns the sorted basenames a store path refers to: from the
