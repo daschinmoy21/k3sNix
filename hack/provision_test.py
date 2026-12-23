@@ -275,6 +275,8 @@ class Provision(unittest.TestCase):
         self.assertEqual([(m["metadata"]["name"], m["data"]) for m in cms],
                          [(n, {"a.json": '{"root": "/nix/store/x"}'}) for n in ("k3snix-catalog", "k3snix-scheduler-catalog")])
         self.assertFalse(any(" delete " in a[-1] for a in self.commands("ssh")))
+        # Some objects are in kube-system, which -n k3snix would refuse.
+        self.assertIn("k3s kubectl apply -f -", [a[-1] for a in self.commands("ssh")])
 
         self.main("switch", "g", "--arm", "vanilla")
         self.main("deploy", "g")

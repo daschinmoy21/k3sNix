@@ -404,7 +404,8 @@ def deploy(a):
     if c["arm"] not in HOST_STORE:
         # Left from a host-store arm, they would run beside the measurements.
         ssh(c, server, f"{kubectl} delete --ignore-not-found ds/k3snix-agent deploy/k3snix-extender deploy/k3snix-scheduler")
-    ssh(c, server, f"{kubectl} apply -f -", input=components(c, version))
+    # Without -n: a scheduler's role binding is in kube-system.
+    ssh(c, server, "k3s kubectl apply -f -", input=components(c, version))
     # Restarted, since nothing reloads a changed catalog or image.
     kinds = "deploy ds" if c["arm"] in HOST_STORE else "deploy"
     for kind in kinds.split():
