@@ -278,6 +278,13 @@ pkgs.testers.runNixOSTest {
         print(json.dumps({k: v for k, v in r.items() if k != "fetched"}))
         assert r["fetched_bytes"] > 0 and r["origin_bytes"] == r["fetched_bytes"] and r["peer_bytes"] == 0, r
 
+    with subtest("an agent serves the catalog's paths and no other store path (#96)"):
+        system = workers[warm].succeed("readlink -f /run/current-system").strip()
+        for path, want in [(hello_root, "200"), (system, "404")]:
+            got = workers[warm].succeed("curl -s -o /dev/null -w '%{http_code}' "
+                                        f"http://127.0.0.1:9860/{path.split('/')[3][:32]}.narinfo")
+            assert got == want, (path, got)
+
     with subtest("k3snix arm: a closure only one worker holds is placed there"):
         r = json.loads(workers[warm].succeed(
             "curl -sSf -X POST http://127.0.0.1:9860/v1/fetch -d '{\"label\":\"unrelated-b\"}'"))
