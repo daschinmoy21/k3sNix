@@ -104,6 +104,16 @@ score = round(10 × (1 − missing ÷ max(closure, scale)) × load)
   closure: the flag's default barely separates nodes for closures well under
   it, which is every bench workload, so the reported runs use held share and
   one comparison run uses the default (#101).
+- `missing` and `closure` are uncompressed NAR bytes, although the packages
+  can travel as gzip. Compressed sizes are known when a catalog is built
+  (`k3snix-bench nar-gzip`), so using them would cost a scheduling request
+  nothing, but on the bench workloads they change no placement: over the 23
+  distinct pairs of nodes that hold up to three of the other closures, neither
+  the missing bytes nor the score orders one pair differently
+  (`hack/score_sizes.py`, #125). NAR sizes are also what the catalog already
+  verifies. The bench set is small and its real closures all compress to about
+  36%, so run the script again if a workload mixes packages that compress very
+  differently.
 - `load` is `-loaded-factor` (0.25) when the node's CPU use is at least
   `-high-cpu` (0.6), or when the spread of CPU use across the candidates is at
   least `-high-spread` (0.16, at most 0.5). Otherwise it is 1. This is
