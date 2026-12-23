@@ -129,6 +129,9 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "k3snix-cluster-${runtime}";
+  # Docker runs take 25-37 min on a normal CI runner and doubled on a slow
+  # one, which hit the default 60 min limit on main (run 51203121983).
+  globalTimeout = if runtime == "docker" then 90 * 60 else 60 * 60;
 
   nodes = {
     origin = common.origin;
