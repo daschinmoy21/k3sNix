@@ -79,7 +79,7 @@ class Fake:
             self.installed.add(args[args.index("--target-host") + 1].split("@")[1])
             return ""
         if cmd == "ssh":
-            remote, host = args[-1], args[-2].split("@")[1]
+            remote, (user, host) = args[-1], args[-2].split("@")
             if input is not None:
                 self.applied = input
             if remote.endswith("version -o json"):
@@ -88,7 +88,7 @@ class Fake:
                 self.rebooting[host] -= 1
                 raise SystemExit("ssh: connect to host port 22: Connection timed out")
             if remote == "true" and ("StrictHostKeyChecking=yes" in args and host not in self.installed
-                                     or "StrictHostKeyChecking=yes" not in args and host in self.in_installer):
+                                     or "StrictHostKeyChecking=yes" not in args and user != "root" and host in self.in_installer):
                 raise SystemExit("ssh ... failed (255)")
             if remote == "nproc":
                 return "4\n"
@@ -210,6 +210,21 @@ class Provision(unittest.TestCase):
                          ["root@203.0.113.11", "k3snix@203.0.113.12", "k3snix@203.0.113.13"])
         for args in self.commands("ssh"):
             self.assertIn("BatchMode=yes", args)  # never stop at a password prompt
+
+    def test_install_does_not_reinstall_a_finished_node_that_is_rebooting(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.installed.add("203.0.113.10")
+        for failing in (3, 4):  # it comes back between two rounds, and within one
+            self.fake.rebooting["203.0.113.10"] = failing
+            self.main("install", "g")
+            self.assertNotIn("203.0.113.10", " ".join(a[-1] for a in self.commands("nixos-anywhere")))
+
+    def test_install_stops_at_a_node_that_never_answers(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.rebooting["203.0.113.10"] = 10**6
+        with self.assertRaisesRegex(SystemExit, "answers no SSH login"):
+            self.main("install", "g")
+        self.assertEqual(self.commands("nixos-anywhere"), [])
 
     def test_install_waits_for_the_last_node_to_come_back_from_its_reboot(self):
         self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
