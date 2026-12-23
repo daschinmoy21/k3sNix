@@ -270,6 +270,15 @@ Rules:
   and records the median RTT and the lowest bandwidth in the cluster file,
   which is also the harness's. The API server listens only privately;
   `tunnel` forwards it to `localhost:6443` for `kubectl` and the harness.
+  Rerunning `install` after an interrupted run skips the nodes that
+  finished and installs a node left in the kexec installer as root.
+
+  First GCP cluster (2026-12-23): one server and three workers,
+  `n2-standard-4` (4 vCPU, 15992 MiB) in `us-central1-a`. RTT over the
+  internal network was 0.25 to 0.32 ms per pair (median 0.302 ms), and
+  iperf3 gave 9.41 to 9.60 Gbit/s per pair (lowest 9411.6 Mbps). The VPC is
+  not the bottleneck at these speeds, so the sweep's `tc` limit decides the
+  bandwidth a run sees.
 - At least one server and three workers per cluster (the paper used one and
   four).
 - The agent (9860), origin, and registry listen only on the private network.
