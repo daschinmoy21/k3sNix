@@ -81,6 +81,24 @@ def answers(args):
         return False
 
 
+def install_target(c, n):
+    """The login to install a node through, or None if it is installed.
+
+    A finished node may still be rebooting, so no answer means wait. One
+    stopped in the kexec installer has root but no longer its bootstrap user."""
+    for _ in range(30):
+        target = next((t for t in (n["bootstrap_ssh"], f"root@{n['public_ip']}") if answers(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", t, "true"])), None)
+        # Asked last: a node that came up since then is not taken for a new one.
+        if answers(["ssh", *ssh_opts(c), "-o", "ConnectTimeout=10", n["ssh"], "true"]):
+            return None
+        if target:
+            return target
+        time.sleep(5)
+    raise SystemExit(f"{n['name']} ({n['public_ip']}) answers no SSH login")
+
+
 def ssh(c, node, command):
     return run(["ssh", *ssh_opts(c), node["ssh"], command])
 
@@ -276,15 +294,10 @@ def install(a):
     with open(os.path.join(d, "known_hosts"), "w") as fh:
         fh.writelines(known)
     for n in c["nodes"]:
-        # A rerun after an interrupted install: skip nodes that finished, and
-        # one stopped in the kexec installer no longer has its bootstrap user.
-        if answers(["ssh", *ssh_opts(c), n["ssh"], "true"]):
+        target = install_target(c, n)
+        if not target:
             print(f"{n['name']} is already installed", flush=True)
             continue
-        target = n["bootstrap_ssh"]
-        if not answers(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
-                        "-o", "UserKnownHostsFile=/dev/null", target, "true"]):
-            target = f"root@{n['public_ip']}"
         print(f"installing {n['name']} ({n['public_ip']}) as {target} ...", flush=True)
         run(["nixos-anywhere", "--flake", f"{flake}#{n['name']}", "--extra-files",
              os.path.join(d, "extra", n["name"]), "--target-host", target], stream=True)
