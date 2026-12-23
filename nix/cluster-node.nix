@@ -193,11 +193,14 @@ in
           set -euo pipefail
           ${pkgs.jq}/bin/jq -r '.paths[].path | ltrimstr("/nix/store/")[:32]' ${manifests}/*.json |
             ${pkgs.coreutils}/bin/sort -u |
-            while read -r hash; do
-              ${pkgs.curl}/bin/curl -sSf --retry 30 --retry-all-errors --retry-delay 1 -o /dev/null \
-                "http://${node.nodeIP}:9877/nar/$hash.nar.gz"
-            done
+            ${pkgs.findutils}/bin/xargs -P4 -I{} ${pkgs.curl}/bin/curl -sSf \
+              --retry 30 --retry-all-errors --retry-delay 1 -o /dev/null \
+              "http://${node.nodeIP}:9877/nar/{}.nar.gz"
         '';
+        # Its own /tmp: systemd empties the shared one of files unused for 10
+        # days, which the origin would still count as cached, and this one
+        # goes when the service stops.
+        PrivateTmp = true;
         TimeoutStartSec = "15min";
         # As the registry: it can start before nodeIP is on the interface.
         Restart = "on-failure";

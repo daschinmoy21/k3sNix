@@ -275,9 +275,11 @@ Rules:
   images. The origin runs on the server, next to the registry, so host-store
   and OCI bytes leave the same machine. Origin and agents serve gzip, the
   codec of the registry's layers (#44). The origin compresses every package
-  when it starts and keeps it, as the registry holds its layers compressed;
-  an agent compresses a package when a peer first asks for it, which is part
-  of what a peer fetch costs. The agent runs on the workers only:
+  when it starts and keeps it, as the registry holds its layers compressed.
+  An agent keeps the compressed copy of each package it fetched and serves
+  that to peers, as containerd does with the layers it pulled. Only a package
+  it did not fetch, one from the node's own system, is compressed when a peer
+  first asks for it. The agent runs on the workers only:
   on the server it would find the origin's closures in its own store and
   serve them as peer bytes.
   Rerunning `install` after an interrupted run skips the nodes that
@@ -367,6 +369,8 @@ How `hack/harness.py` gets them (#64):
 - **`store_bytes`** and **`image_store_bytes`** are the disk bytes the
   workers gained from the reset to the end of the run, so the seeded state
   counts: workload paths in `/nix/store`, and the runtime's whole directory.
+  The latter holds the pulled layers of the OCI arms and, in the agent's
+  container, the compressed packages it keeps for peers.
 
 Every result records the cluster, node specs, measured RTT and bandwidth
 between nodes, runtime, arm, image granularity, scenario, and the git commit.

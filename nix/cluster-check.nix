@@ -86,6 +86,9 @@ let
               || lib.hasInfix "-nar-compression=gzip" c.systemd.services.k3snix-origin.serviceConfig.ExecStart
             ) "the origin does not serve gzip, as the registry does")
             (expect (
+              n.worker || c.systemd.services.k3snix-origin.serviceConfig.PrivateTmp
+            ) "the origin's NAR cache is in the shared /tmp, which systemd cleans")
+            (expect (
               lib.elem 9877 fw.interfaces.${iface}.allowedTCPPorts == !n.worker && !lib.elem 9877 fw.allowedTCPPorts
             ) "origin port not open privately on the server alone")
             (expect (

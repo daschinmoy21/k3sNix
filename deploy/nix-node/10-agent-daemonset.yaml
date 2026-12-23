@@ -54,6 +54,8 @@ spec:
             - -peer-port=9860
             # As the registry's layers, so the arms' wire bytes compare (#44).
             - -nar-compression=gzip
+            # Longer than a run, so peers get the kept downloads throughout.
+            - -dump-ttl=24h
             - -gcroots-dir=/host/gcroots
             - -kubelet-pods-dir=/host/kubelet-pods
           env:
