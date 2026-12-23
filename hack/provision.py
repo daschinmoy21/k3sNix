@@ -70,7 +70,33 @@ def run(args, input=None, env=None, stream=False):
 def ssh_opts(c):
     """Only the host keys install put on the nodes are trusted."""
     return ["-o", f"UserKnownHostsFile={os.path.join(cluster_dir(c['name']), 'known_hosts')}",
-            "-o", "StrictHostKeyChecking=yes"]
+            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
+
+
+def answers(args):
+    try:
+        run(args)
+        return True
+    except SystemExit:
+        return False
+
+
+def install_target(c, n):
+    """The login to install a node through, or None if it is installed.
+
+    A finished node may still be rebooting, so no answer means wait. One
+    stopped in the kexec installer has root but no longer its bootstrap user."""
+    for _ in range(30):
+        target = next((t for t in (n["bootstrap_ssh"], f"root@{n['public_ip']}") if answers(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", t, "true"])), None)
+        # Asked last: a node that came up since then is not taken for a new one.
+        if answers(["ssh", *ssh_opts(c), "-o", "ConnectTimeout=10", n["ssh"], "true"]):
+            return None
+        if target:
+            return target
+        time.sleep(5)
+    raise SystemExit(f"{n['name']} ({n['public_ip']}) answers no SSH login")
 
 
 def ssh(c, node, command):
@@ -268,10 +294,21 @@ def install(a):
     with open(os.path.join(d, "known_hosts"), "w") as fh:
         fh.writelines(known)
     for n in c["nodes"]:
-        print(f"installing {n['name']} ({n['public_ip']}) ...", flush=True)
+        target = install_target(c, n)
+        if not target:
+            print(f"{n['name']} is already installed", flush=True)
+            continue
+        print(f"installing {n['name']} ({n['public_ip']}) as {target} ...", flush=True)
         run(["nixos-anywhere", "--flake", f"{flake}#{n['name']}", "--extra-files",
-             os.path.join(d, "extra", n["name"]), "--target-host", n["bootstrap_ssh"]], stream=True)
+             os.path.join(d, "extra", n["name"]), "--target-host", target], stream=True)
     for n in c["nodes"]:
+        # nixos-anywhere returns while the node it installed still reboots.
+        for _ in range(60):
+            if answers(["ssh", *ssh_opts(c), "-o", "ConnectTimeout=10", n["ssh"], "true"]):
+                break
+            time.sleep(5)
+        else:
+            raise SystemExit(f"{n['name']} did not come back after its install; rerun install {c['name']}")
         n["cpus"] = int(ssh(c, n, "nproc"))
         n["memory_mib"] = int(re.search(r"MemTotal:\s+(\d+)", ssh(c, n, "cat /proc/meminfo")).group(1)) // 1024
     save(c)
