@@ -61,6 +61,7 @@ scripts() {
   python3 -I hack/results_test.py
   python3 -I hack/harness_test.py
   python3 -I hack/provision_test.py
+  python3 -I hack/score_sizes_test.py
 }
 
 vm_list() {
