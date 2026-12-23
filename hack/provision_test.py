@@ -226,7 +226,9 @@ class Provision(unittest.TestCase):
         self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
         self.main("gcp-delete", "g")
         listing, delete = self.commands("gcloud")[-2:]
-        self.assertIn("--filter=name~^g-(server|w[0-9]+)$", listing)  # not another cluster's g-x-server
+        self.assertIn("--zones=z", listing)  # list has no --zone
+        self.assertIn("--zone=z", delete)
+        self.assertIn('--filter=name~"^g-(server|w[0-9]+)$"', listing)  # not another cluster's g-x-server
         self.assertEqual(delete[2:4], ["instances", "delete"])
         self.assertEqual([a for a in delete[4:] if not a.startswith("--")], ["g-server", "g-w1", "g-w2", "g-w3"])
         self.assertIn("--quiet", delete)
