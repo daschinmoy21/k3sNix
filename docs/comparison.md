@@ -189,7 +189,8 @@ narinfo then names `nar/<hash>.nar.gz` with the uncompressed `NarHash` and
 not fit the fetcher's 5 s narinfo timeout on a big path, and Nix treats them
 as optional. `k3snix_nar_bytes_served`, `k3snix_origin_bytes` and
 `k3snix_fetch_peer_bytes` still count NAR bytes; the `*_wire_bytes` counters
-count what crossed the network. These tables are not yet rerun with gzip. Churn is
+count what crossed the network. The benchmark cluster serves gzip
+([evaluation.md](./evaluation.md#clusters)); these tables are not yet rerun with it. Churn is
 zero-filled and compresses almost away; real coreutils gives the meaningful
 compression comparison. Equal-compressor gzip numbers remain in the model.
 

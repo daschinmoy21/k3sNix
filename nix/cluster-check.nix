@@ -82,6 +82,10 @@ let
             ) "DHCP is not on eth0 alone, which breaks DNS on GCP")
             (expect (c.systemd.services ? k3snix-origin == !n.worker) "the origin runs on the server alone")
             (expect (
+              n.worker
+              || lib.hasInfix "-nar-compression=gzip" c.systemd.services.k3snix-origin.serviceConfig.ExecStart
+            ) "the origin does not serve gzip, as the registry does")
+            (expect (
               lib.elem 9877 fw.interfaces.${iface}.allowedTCPPorts == !n.worker && !lib.elem 9877 fw.allowedTCPPorts
             ) "origin port not open privately on the server alone")
             (expect (

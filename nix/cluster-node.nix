@@ -18,6 +18,7 @@ let
   cfg = config.k3snix.cluster;
   node = config.k3snix.node;
   netcup = cfg.provider == "netcup";
+  manifests = "${k3snixComponents.catalogs.${node.workloads}}/manifests";
   peer = lib.types.submodule {
     options = {
       publicKey = lib.mkOption { type = lib.types.str; };
@@ -178,13 +179,26 @@ in
     # they are in the server's system closure: a reset keeps them. No agent
     # may run here, or it would serve them as peer bytes (provision.py
     # deploy).
+    #
+    # It serves gzip, as the registry does (#44), and has every NAR
+    # compressed before it counts as started, then keeps them: the registry's
+    # layers are compressed beforehand too, and a run must not be slower
+    # because the origin sat idle before it.
     systemd.services.k3snix-origin = lib.mkIf (node.role == "server") {
       wantedBy = [ "multi-user.target" ];
       path = [ pkgs.nix ];
       serviceConfig = {
-        ExecStart = "${k3snixComponents.k3snix}/bin/k3snix-agent -listen=${node.nodeIP}:9877 -store=/nix/store -catalog=${
-          k3snixComponents.catalogs.${node.workloads}
-        }/manifests -catalog-only";
+        ExecStart = "${k3snixComponents.k3snix}/bin/k3snix-agent -listen=${node.nodeIP}:9877 -store=/nix/store -catalog=${manifests} -catalog-only -nar-compression=gzip -dump-ttl=87600h";
+        ExecStartPost = pkgs.writeShellScript "k3snix-origin-warm" ''
+          set -euo pipefail
+          ${pkgs.jq}/bin/jq -r '.paths[].path | ltrimstr("/nix/store/")[:32]' ${manifests}/*.json |
+            ${pkgs.coreutils}/bin/sort -u |
+            while read -r hash; do
+              ${pkgs.curl}/bin/curl -sSf --retry 30 --retry-all-errors --retry-delay 1 -o /dev/null \
+                "http://${node.nodeIP}:9877/nar/$hash.nar.gz"
+            done
+        '';
+        TimeoutStartSec = "15min";
         # As the registry: it can start before nodeIP is on the interface.
         Restart = "on-failure";
         RestartSec = 2;

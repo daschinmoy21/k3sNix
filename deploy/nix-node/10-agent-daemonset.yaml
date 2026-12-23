@@ -52,6 +52,8 @@ spec:
             - -materialize=nix
             - -peers-dns=k3snix-agent-peers.k3snix.svc.cluster.local
             - -peer-port=9860
+            # As the registry's layers, so the arms' wire bytes compare (#44).
+            - -nar-compression=gzip
             - -gcroots-dir=/host/gcroots
             - -kubelet-pods-dir=/host/kubelet-pods
           env:
