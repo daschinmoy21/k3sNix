@@ -44,6 +44,10 @@ class Fake:
     def __init__(self, fail_create=False):
         self.calls, self.fail_create, self.vms = [], fail_create, []
         self.rules = DEFAULT_VPC_RULES
+        # Hosts that answer on their pinned key, and hosts whose bootstrap
+        # login is gone because an install stopped in the kexec installer.
+        self.installed, self.in_installer = set(), set()
+        self.rebooting = {}  # host: how many more logins fail while it reboots
 
     def __call__(self, args, input=None, env=None, stream=False):
         self.calls.append((args, env))
@@ -71,8 +75,21 @@ class Fake:
                 with open(f, "w") as fh:
                     fh.write(text)
             return ""
+        if cmd == "nixos-anywhere":
+            self.installed.add(args[args.index("--target-host") + 1].split("@")[1])
+            return ""
         if cmd == "ssh":
-            remote = args[-1]
+            remote, (user, host) = args[-1], args[-2].split("@")
+            if input is not None:
+                self.applied = input
+            if remote.endswith("version -o json"):
+                return json.dumps({"serverVersion": {"gitVersion": "v1.36.4+k3s1"}})
+            if self.rebooting.get(host):
+                self.rebooting[host] -= 1
+                raise SystemExit("ssh: connect to host port 22: Connection timed out")
+            if remote == "true" and ("StrictHostKeyChecking=yes" in args and host not in self.installed
+                                     or "StrictHostKeyChecking=yes" not in args and user != "root" and host in self.in_installer):
+                raise SystemExit("ssh ... failed (255)")
             if remote == "nproc":
                 return "4\n"
             if remote.startswith("cat /proc/meminfo"):
@@ -178,10 +195,50 @@ class Provision(unittest.TestCase):
         known = read(os.path.join(d, "known_hosts")).splitlines()
         self.assertEqual(known[0], "198.51.100.1 ssh-ed25519 AAAAs.host")
         for args in self.commands("ssh"):
-            self.assertIn("StrictHostKeyChecking=yes", args)
+            if args[-1] != "true":  # only the bootstrap login probe runs before the host key is known
+                self.assertIn("StrictHostKeyChecking=yes", args)
         c = self.cluster("n")
         self.assertEqual((c["nodes"][0]["cpus"], c["nodes"][0]["memory_mib"]), (4, 16000))
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, "kubeconfig")).st_mode), 0o600)
+
+    def test_install_resumes_after_an_interrupted_run(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.installed.add("203.0.113.10")  # the server finished
+        self.fake.in_installer.add("203.0.113.11")  # w1 stopped in the kexec installer
+        self.main("install", "g")
+        self.assertEqual([a[a.index("--target-host") + 1] for a in self.commands("nixos-anywhere")],
+                         ["root@203.0.113.11", "k3snix@203.0.113.12", "k3snix@203.0.113.13"])
+        for args in self.commands("ssh"):
+            self.assertIn("BatchMode=yes", args)  # never stop at a password prompt
+
+    def test_install_does_not_reinstall_a_finished_node_that_is_rebooting(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.installed.add("203.0.113.10")
+        for failing in (3, 4):  # it comes back between two rounds, and within one
+            self.fake.rebooting["203.0.113.10"] = failing
+            self.main("install", "g")
+            self.assertNotIn("203.0.113.10", " ".join(a[-1] for a in self.commands("nixos-anywhere")))
+
+    def test_install_stops_at_a_node_that_never_answers(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.rebooting["203.0.113.10"] = 10**6
+        with self.assertRaisesRegex(SystemExit, "answers no SSH login"):
+            self.main("install", "g")
+        self.assertEqual(self.commands("nixos-anywhere"), [])
+
+    def test_install_waits_for_the_last_node_to_come_back_from_its_reboot(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.rebooting["203.0.113.13"] = 0
+        real = self.fake.__call__
+
+        def fake(args, input=None, env=None, stream=False):
+            out = real(args, input, env, stream)
+            if args[0] == "nixos-anywhere" and "203.0.113.13" in args[-1]:
+                self.fake.rebooting["203.0.113.13"] = 3  # still rebooting when nixos-anywhere returns
+            return out
+        provision.run = fake
+        self.main("install", "g")
+        self.assertEqual(self.cluster("g")["nodes"][3]["cpus"], 4)
 
     def test_measure_records_median_rtt_and_lowest_bandwidth(self):
         self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
@@ -203,6 +260,44 @@ class Provision(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", rebuilds[0][1]["NIX_SSHOPTS"])
         self.assertTrue(any("k3snix.io/arm=vanilla" in a[-1] for a in self.commands("ssh")))
         self.assertEqual(self.cluster("g")["arm"], "vanilla")
+
+    def test_switch_does_not_build_the_revision_of_the_first_install(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.main("switch", "g", "--arm", "vanilla")
+        lock = os.path.join(provision.cluster_dir("g"), "flake", "flake.lock")
+        with open(lock, "w") as fh:
+            fh.write("{}")
+        self.main("switch", "g", "--arm", "lrscheduler")
+        self.assertFalse(os.path.exists(lock))
+
+    def test_deploy_applies_what_the_arm_needs(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        c = self.cluster("g")
+        c["catalog"] = os.path.join(self.tmp, "manifests")
+        os.makedirs(c["catalog"])
+        with open(os.path.join(c["catalog"], "a.json"), "w") as fh:
+            fh.write('{"root": "/nix/store/x"}')
+        provision.save(c)
+        self.main("deploy", "g")
+        out = self.fake.applied
+        self.assertIn("-origin=http://10.128.0.2:9877\n", out)
+        self.assertIn("value: 10.128.0.2:5000\n", out)
+        self.assertIn("registry.k8s.io/kube-scheduler:v1.36.4\n", out)
+        self.assertNotIn("k3snix:dev", out)
+        # An agent on the server would serve the origin's paths as a peer.
+        self.assertNotIn("tolerations", out)
+        cms = [json.loads(d) for d in out.split("\n---\n") if d.startswith("{")]
+        self.assertEqual([(m["metadata"]["name"], m["data"]) for m in cms],
+                         [(n, {"a.json": '{"root": "/nix/store/x"}'}) for n in ("k3snix-catalog", "k3snix-scheduler-catalog")])
+        self.assertFalse(any(" delete " in a[-1] for a in self.commands("ssh")))
+        # Some objects are in kube-system, which -n k3snix would refuse.
+        self.assertIn("k3s kubectl apply -f -", [a[-1] for a in self.commands("ssh")])
+
+        self.main("switch", "g", "--arm", "vanilla")
+        self.main("deploy", "g")
+        self.assertIn("lrscheduler:nix", self.fake.applied)
+        self.assertNotIn("k3snix-agent", self.fake.applied)
+        self.assertTrue(any("delete --ignore-not-found ds/k3snix-agent" in a[-1] for a in self.commands("ssh")))
 
     def test_gcp_create_refuses_a_vpc_without_the_rules_before_making_vms(self):
         self.fake.rules = [r for r in DEFAULT_VPC_RULES if r["name"] != "default-allow-internal"]

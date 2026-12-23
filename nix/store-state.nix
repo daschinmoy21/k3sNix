@@ -12,6 +12,11 @@
 #   k3snix-store-state snapshot              print, as JSON, the store paths
 #                                            outside the system closure and
 #                                            the baseline images
+#   k3snix-store-state disk                  print, as JSON, the disk bytes of
+#                                            those store paths and of the
+#                                            runtime's whole image store
+#   k3snix-store-state layers                print "digest size" of every blob
+#                                            containerd holds
 #
 # reset expects the workload pods to be gone already, and the harness
 # restarts the agents afterwards so none serves or scores a path it no
@@ -34,6 +39,7 @@ pkgs.writeShellApplication {
     pkgs.coreutils
     pkgs.curl
     pkgs.findutils
+    pkgs.gawk
     pkgs.gnugrep
     pkgs.jq
     pkgs.nix
@@ -48,6 +54,7 @@ pkgs.writeShellApplication {
     registry=${if registry == null then "" else registry}
     serve_registry=${if serveRegistry then "1" else "0"}
     roots=/nix/var/nix/gcroots/k3snix
+    image_store=${if runtime == "docker" then "/var/lib/docker" else "/var/lib/rancher/k3s/agent/containerd"}
 
     die() { echo "k3snix-store-state: $*" >&2; exit 1; }
 
@@ -121,8 +128,19 @@ pkgs.writeShellApplication {
             store_paths: ($paths | split("\n") | map(select(. != ""))),
             images: ($images | split("\n") | map(select(. != "")))}'
         ;;
+      disk)
+        paths=$(workload_paths) || die "cannot list the store paths"
+        store=$(printf '%s' "$paths" | xargs -r -d '\n' du -s --block-size=1 | awk '{s += $1} END {printf "%.0f", s}')
+        # -x: a running container's root is an overlay mount of the same files.
+        images=$(du -sx --block-size=1 "$image_store" | cut -f1)
+        jq -cn --argjson s "$store" --argjson i "$images" '{store: $s, images: $i}'
+        ;;
+      layers)
+        [ "$runtime" = containerd ] || die "layers: containerd only"
+        find "$image_store/io.containerd.content.v1.content/blobs/sha256" -type f -printf 'sha256:%f %s\n'
+        ;;
       *)
-        die "usage: reset | seed-closure ROOT | seed-image LABEL GRANULARITY | snapshot"
+        die "usage: reset | seed-closure ROOT | seed-image LABEL GRANULARITY | snapshot | disk | layers"
         ;;
     esac
   '';

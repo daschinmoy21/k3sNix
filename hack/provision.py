@@ -30,6 +30,9 @@ lib.clusterNodes and holds nothing secret; and the kubeconfig.
                them, since K3s applies --node-label only when a node joins.
   measure      ping and iperf3 between every pair of nodes over the private
                network; records the median RTT and the lowest bandwidth.
+  deploy       applies the components of the cluster's arm from deploy/ (the
+               images and the origin are part of the nodes); run it after
+               install and after every switch.
   tunnel       forwards localhost:6443 to the API server, which listens only
                on the private network; then KUBECONFIG=clusters/NAME/kubeconfig.
   gcp-delete   deletes every VM of the cluster that exists, so also after a
@@ -39,6 +42,7 @@ Standard library only; run it with python3 -I from `nix develop`.
 """
 
 import argparse
+import contextlib
 import ipaddress
 import json
 import os
@@ -54,6 +58,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLUSTERS = os.path.join(REPO, "clusters")
 WG_NET = "10.70.0"
 ARMS = ["vanilla", "lrscheduler", "lrscheduler-p2p", "default-hoststore", "k3snix"]
+HOST_STORE = {"default-hoststore", "k3snix"}
 
 
 def run(args, input=None, env=None, stream=False):
@@ -70,11 +75,37 @@ def run(args, input=None, env=None, stream=False):
 def ssh_opts(c):
     """Only the host keys install put on the nodes are trusted."""
     return ["-o", f"UserKnownHostsFile={os.path.join(cluster_dir(c['name']), 'known_hosts')}",
-            "-o", "StrictHostKeyChecking=yes"]
+            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
 
 
-def ssh(c, node, command):
-    return run(["ssh", *ssh_opts(c), node["ssh"], command])
+def answers(args):
+    try:
+        run(args)
+        return True
+    except SystemExit:
+        return False
+
+
+def install_target(c, n):
+    """The login to install a node through, or None if it is installed.
+
+    A finished node may still be rebooting, so no answer means wait. One
+    stopped in the kexec installer has root but no longer its bootstrap user."""
+    for _ in range(30):
+        target = next((t for t in (n["bootstrap_ssh"], f"root@{n['public_ip']}") if answers(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", t, "true"])), None)
+        # Asked last: a node that came up since then is not taken for a new one.
+        if answers(["ssh", *ssh_opts(c), "-o", "ConnectTimeout=10", n["ssh"], "true"]):
+            return None
+        if target:
+            return target
+        time.sleep(5)
+    raise SystemExit(f"{n['name']} ({n['public_ip']}) answers no SSH login")
+
+
+def ssh(c, node, command, input=None):
+    return run(["ssh", *ssh_opts(c), node["ssh"], command], input=input)
 
 
 def cluster_dir(name):
@@ -239,6 +270,10 @@ def write_flake(c):
   }};
 }}
 """)
+    # A lock pins this repository at the first install, so a later switch
+    # would build old code. Its own flake.lock pins everything else.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(d, "flake.lock"))
     return f"path:{d}"
 
 
@@ -268,10 +303,21 @@ def install(a):
     with open(os.path.join(d, "known_hosts"), "w") as fh:
         fh.writelines(known)
     for n in c["nodes"]:
-        print(f"installing {n['name']} ({n['public_ip']}) ...", flush=True)
+        target = install_target(c, n)
+        if not target:
+            print(f"{n['name']} is already installed", flush=True)
+            continue
+        print(f"installing {n['name']} ({n['public_ip']}) as {target} ...", flush=True)
         run(["nixos-anywhere", "--flake", f"{flake}#{n['name']}", "--extra-files",
-             os.path.join(d, "extra", n["name"]), "--target-host", n["bootstrap_ssh"]], stream=True)
+             os.path.join(d, "extra", n["name"]), "--target-host", target], stream=True)
     for n in c["nodes"]:
+        # nixos-anywhere returns while the node it installed still reboots.
+        for _ in range(60):
+            if answers(["ssh", *ssh_opts(c), "-o", "ConnectTimeout=10", n["ssh"], "true"]):
+                break
+            time.sleep(5)
+        else:
+            raise SystemExit(f"{n['name']} did not come back after its install; rerun install {c['name']}")
         n["cpus"] = int(ssh(c, n, "nproc"))
         n["memory_mib"] = int(re.search(r"MemTotal:\s+(\d+)", ssh(c, n, "cat /proc/meminfo")).group(1)) // 1024
     save(c)
@@ -281,7 +327,7 @@ def install(a):
         # It names https://127.0.0.1:6443, which `tunnel` forwards.
         fh.write(ssh(c, server, "cat /etc/rancher/k3s/k3s.yaml"))
     os.chmod(os.path.join(d, "kubeconfig"), 0o600)
-    print(f"clusters/{c['name']}: every node Ready; next: measure {c['name']}")
+    print(f"clusters/{c['name']}: every node Ready; next: measure {c['name']}, deploy {c['name']}")
 
 
 def wait_ready(c, server, timeout=900, sleep=time.sleep):
@@ -313,6 +359,73 @@ def switch(a):
                 f"k3snix.io/arm={shlex.quote(c['arm'])} k3snix.io/runtime={shlex.quote(c['runtime'])}")
     wait_ready(c, server)
     print(f"clusters/{c['name']}: {c['arm']} on {c['runtime']}")
+
+
+TOLERATIONS = """\
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+"""
+
+
+def manifest(path, *swaps):
+    """A file of deploy/ with each (old, new) replaced; old must be there."""
+    with open(os.path.join(REPO, "deploy", path)) as fh:
+        text = fh.read()
+    for old, new in swaps:
+        if text.count(old) != 1:
+            raise SystemExit(f"deploy/{path} changed: expected {old!r} once")
+        text = text.replace(old, new)
+    return text
+
+
+def components(c, kubernetes):
+    """The manifests the cluster's arm needs, as one YAML stream."""
+    server = next(n for n in c["nodes"] if not n["worker"])
+    docs = [manifest("00-namespace.yaml"),
+            manifest("32-lrscheduler.yaml", ("value: REGISTRY", f"value: {c['registry']}"))]
+    if c["arm"] in HOST_STORE:
+        data = {}
+        for f in sorted(os.listdir(c["catalog"])):
+            with open(os.path.join(c["catalog"], f)) as fh:
+                data[f] = fh.read()
+        docs += [json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "data": data,
+                             "metadata": {"name": name, "namespace": "k3snix"}})
+                 for name in ("k3snix-catalog", "k3snix-scheduler-catalog")]
+        docs += [
+            # Not on the server: its store holds the origin's closures, which
+            # an agent there would serve as peer bytes.
+            manifest("nix-node/10-agent-daemonset.yaml", (TOLERATIONS, ""),
+                     ("http://k3snix-origin.k3snix.svc.cluster.local:9877", f"http://{server['private_ip']}:9877")),
+            manifest("30-extender.yaml", ("image: k3snix:dev", "image: k3snix:nix")),
+            # A scheduler newer than the API server never becomes ready.
+            manifest("31-scheduler.yaml", ("kube-scheduler:v1.32.5", f"kube-scheduler:{kubernetes}")),
+        ]
+    return "\n---\n".join(docs)
+
+
+def deploy(a):
+    c = load(a.name)
+    server = next(n for n in c["nodes"] if not n["worker"])
+    kubectl = "k3s kubectl -n k3snix"
+    # v1.36.4+k3s1 is upstream's v1.36.4.
+    version = json.loads(ssh(c, server, f"{kubectl} version -o json"))["serverVersion"]["gitVersion"].split("+")[0]
+    if c["arm"] not in HOST_STORE:
+        # Left from a host-store arm, they would run beside the measurements.
+        ssh(c, server, f"{kubectl} delete --ignore-not-found ds/k3snix-agent deploy/k3snix-extender deploy/k3snix-scheduler")
+    # Without -n: a scheduler's role binding is in kube-system.
+    ssh(c, server, "k3s kubectl apply -f -", input=components(c, version))
+    # Restarted, since nothing reloads a changed catalog or image.
+    kinds = "deploy ds" if c["arm"] in HOST_STORE else "deploy"
+    for kind in kinds.split():
+        ssh(c, server, f"{kubectl} rollout restart {kind}")
+        ssh(c, server, f"for d in $({kubectl} get {kind} -o name); do "
+                       f"{kubectl} rollout status --timeout=300s $d || exit 1; done")
+    print(f"clusters/{c['name']}: components of {c['arm']} are running")
 
 
 def measure(a):
@@ -368,7 +481,7 @@ def main(argv=None):
     s = new("switch", switch)
     s.add_argument("--arm", choices=ARMS)
     s.add_argument("--runtime", choices=["containerd", "docker"])
-    for name, fn in [("install", install), ("measure", measure), ("tunnel", tunnel), ("gcp-delete", gcp_delete)]:
+    for name, fn in [("install", install), ("measure", measure), ("deploy", deploy), ("tunnel", tunnel), ("gcp-delete", gcp_delete)]:
         new(name, fn)
     a = p.parse_args(argv)
     if getattr(a, "workers", 3) < 3:

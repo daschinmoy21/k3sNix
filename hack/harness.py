@@ -45,10 +45,10 @@ LRScheduler (deploy/):
    from an earlier run is removed),
    "nodes": [{"name" (the Kubernetes node name), "ssh" (user@host), "cpus", "memory_mib",
               "worker" (true: runs workload pods)}]}
-kubectl uses the usual KUBECONFIG. Byte counts come from each host-store
-pod's fetch reply; the OCI arms' bytes and the cluster metrics are null
-until the registry's transfers are attributed per pod (#64). Standard
-library only; run it with python3 -I.
+kubectl uses the usual KUBECONFIG. A host-store pod's bytes come from its
+fetch reply, an OCI pod's from the registry's access log (oci_transfers).
+docs/evaluation.md, Metrics, defines the cluster metrics. Standard library
+only; run it with python3 -I.
 """
 
 import argparse
@@ -58,6 +58,7 @@ import queue
 import random
 import re
 import shlex
+import statistics
 import subprocess
 import sys
 import threading
@@ -108,11 +109,14 @@ class Cluster:
         self.workers = sorted(n["name"] for n in spec["nodes"] if n.get("worker"))
         self._manifests = {}
 
-    def root(self, label):
+    def manifest(self, label):
         if label not in self._manifests:
             with open(os.path.join(self.spec["catalog"], f"{label}.json")) as fh:
                 self._manifests[label] = json.load(fh)
-        return self._manifests[label]["root"]
+        return self._manifests[label]
+
+    def root(self, label):
+        return self.manifest(label)["root"]
 
     def store_state(self, node, *args):
         return self.node_exec(node, shlex.join(["k3snix-store-state", *args]))
@@ -169,8 +173,10 @@ def _kubectl(args, stdin=None):
                           check=True).stdout
 
 
-def _ssh(node, command):
-    return subprocess.run(["ssh", node["ssh"], command], capture_output=True, text=True,
+def _ssh(node, command, known_hosts=None):
+    opts = known_hosts and ["-o", f"UserKnownHostsFile={known_hosts}", "-o", "StrictHostKeyChecking=yes",
+                            "-o", "BatchMode=yes"]
+    return subprocess.run(["ssh", *(opts or []), node["ssh"], command], capture_output=True, text=True,
                           check=True).stdout
 
 
@@ -409,11 +415,114 @@ def fetch_reply(cluster, pod):
         return None
 
 
+# The registry's access log, one line per request (combined log format): the
+# client, the image label, the blob and the bytes sent.
+BLOB_GET = re.compile(r'^(\S+) \S+ \S+ \[[^\]]*\] "GET /v2/k3snix-oci/([^/ ]+)/blobs/(sha256:[0-9a-f]{64}) '
+                      r'[^"]*" 20[06] (\d+)', re.M)
+MANIFEST_TYPES = ("application/vnd.docker.distribution.manifest.v2+json, "
+                  "application/vnd.oci.image.manifest.v1+json")
+
+
+class RegistryLog:
+    """What the registry sends to each node from now on."""
+
+    def __init__(self, cluster):
+        self.cluster = cluster
+        items = json.loads(cluster.kubectl(["get", "nodes", "-o", "json"]))["items"]
+        self.node_of = {a["address"]: n["metadata"]["name"] for n in items
+                        for a in n["status"]["addresses"] if a["type"] == "InternalIP"}
+        host = cluster.spec["registry"].rpartition(":")[0]
+        if host not in self.node_of:
+            raise ValueError(f"no node has the registry's address {host}: {self.node_of}")
+        self.server = next(n for n in cluster.spec["nodes"] if n["name"] == self.node_of[host])
+        out = cluster.node_exec(self.server, "journalctl -u docker-registry -n 0 --show-cursor")
+        self.cursor = out.rpartition("-- cursor: ")[2].strip()
+        if not self.cursor:
+            raise RuntimeError(f"journalctl gave no cursor: {out!r}")
+
+    def blobs(self):
+        """{(node, label, digest): bytes sent} since the start."""
+        log = self.cluster.node_exec(self.server, "journalctl --sync && journalctl -u docker-registry -o cat "
+                                     + shlex.quote(f"--after-cursor={self.cursor}"))
+        sent = {}
+        for ip, label, digest, n in BLOB_GET.findall(log):
+            key = (self.node_of.get(ip, ip), label, digest)
+            sent[key] = sent.get(key, 0) + int(n)
+        return sent
+
+    def manifest(self, label, granularity):
+        url = f"http://{self.cluster.spec['registry']}/v2/k3snix-oci/{label}/manifests/{granularity}"
+        return json.loads(self.cluster.node_exec(
+            self.server, shlex.join(["curl", "-sSf", "-H", f"Accept: {MANIFEST_TYPES}", url])))
+
+
+def oci_transfers(placed, sent, manifests, held, arrived=None):
+    """What each ready pod's image pull moved: {pod: (origin, peer, layers
+    already on the node, image bytes)}.
+
+    placed is [(pod, node, label, ready)] in trace order, sent the
+    registry's blob bytes (RegistryLog.blobs), held {node: labels it held
+    before the run}, and arrived, on a P2P cluster, {node: digests its
+    containerd gained}: a blob that arrived but that the registry did not
+    send came from a peer. Pods of one image on one node share one pull,
+    which counts for the first of them."""
+    stray = {k[:2] for k in sent} - {(node, label) for _, node, label, _ in placed}
+    if stray:
+        raise RuntimeError(f"the registry sent layers to nodes that ran no such pod: {sorted(stray)}")
+    out, pulled, claimed = {}, set(), set()
+    for pod, node, label, ready in placed:
+        if not ready:
+            continue
+        m = manifests[label]
+        config, layers = m["config"]["digest"], {b["digest"]: b["size"] for b in m["layers"]}
+        blobs = {config: m["config"]["size"], **layers}
+        first = (node, label) not in pulled
+        pulled.add((node, label))
+        origin = {d: sent[node, label, d] for d in blobs if first and (node, label, d) in sent}
+        peer = {}
+        for d, size in blobs.items():
+            if arrived is not None and d in arrived[node] and (node, d) not in claimed:
+                claimed.add((node, d))
+                rest = size - sum(n for (at, _, digest), n in sent.items() if (at, digest) == (node, d))
+                if rest > 0:
+                    peer[d] = rest
+        # Every pull of an image the node lacked moves at least its config.
+        if first and label not in held[node] and config not in origin and config not in peer:
+            raise RuntimeError(f"{pod}: no transfer of {label} to {node} was recorded; the registry log is incomplete")
+        out[pod] = (sum(origin.values()), sum(peer.values()),
+                    sum(d not in origin and d not in peer for d in layers), sum(blobs.values()))
+    return out
+
+
+def cpu_times(cluster):
+    """{worker: (busy, total) jiffies}, counted as internal/agent/load.go does."""
+    out = {}
+    for n in cluster.spec["nodes"]:
+        if n["worker"]:
+            # user nice system idle iowait irq softirq steal
+            v = [int(x) for x in cluster.node_exec(n, "head -n1 /proc/stat").split()[1:9]]
+            out[n["name"]] = (sum(v) - v[3] - v[4], sum(v))
+    return out
+
+
+def disk_use(cluster):
+    """(store paths, image store) disk bytes, summed over the workers."""
+    got = [json.loads(cluster.store_state(n, "disk")) for n in cluster.spec["nodes"] if n["worker"]]
+    return sum(d["store"] for d in got), sum(d["images"] for d in got)
+
+
+def layers(cluster):
+    """{worker: digests in its containerd}."""
+    return {n["name"]: {line.split()[0] for line in cluster.store_state(n, "layers").splitlines()}
+            for n in cluster.spec["nodes"] if n["worker"]}
+
+
 def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=None,
         gap=10.0, replicas=6, out=".", timeout=600, commit=None):
     if arm not in SCHEDULER:
         raise ValueError(f"{arm} is not runnable yet")
-    w = cluster.spec["workloads"]
+    spec = cluster.spec
+    w = spec["workloads"]
     states = sorted(results.STATES[scenario])
     state = store_state or (states[0] if len(states) == 1 else "cold")
     if state not in results.STATES[scenario]:
@@ -430,8 +539,10 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
 
     # Started now, so it is live well before the first pod.
     watch = cluster.watch(f"{LABEL}-run={run_id}") if cluster.watch else None
+    registry = before = None
     try:
         reset(cluster, kind)
+        disk0 = disk_use(cluster)
         seed_state(cluster, arm, granularity, scenario, state, seed, run_id)
         # After seeding, which need not crawl at the sweep's rates.
         shape(cluster)
@@ -445,12 +556,27 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
             want[n["name"]] = sorted(json.loads(snap)["images"])
         if arm not in HOST_STORE:
             wait_image_status(cluster, want)
+            registry = RegistryLog(cluster)
+            before = layers(cluster) if arm == P2P else None
+        cpu0 = cpu_times(cluster)
         measured = run_pods(cluster, arm, granularity, steps, run_id, timeout, watch)
+        cpu1 = cpu_times(cluster)
     finally:
         if watch:
             watch.close()
 
-    pods = []
+    disk1 = disk_use(cluster)
+    moved = {}
+    if registry:
+        sent = registry.blobs()
+        arrived = {n: got - before[n] for n, got in layers(cluster).items()} if arm == P2P else None
+        prefix = f"{spec['registry']}/k3snix-oci/"
+        held = {n: {r[len(prefix):].rpartition(":")[0] for r in refs} for n, refs in want.items()}
+        placed = [(s["pod"], measured[s["pod"]][0], s["label"], measured[s["pod"]][2] is not None) for s in steps]
+        moved = oci_transfers(placed, sent, {s["label"]: registry.manifest(s["label"], granularity) for s in steps},
+                              held, arrived)
+
+    pods, predicted, needed, reused = [], [], [], []
     for s in steps:
         node, sched, ready = measured.get(s["pod"], (None, None, None))
         p = {"name": s["pod"], "label": s["label"], "node": node, "ready_s": ready,
@@ -462,9 +588,25 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
                      bytes_origin=r["origin_wire_bytes"], bytes_peer=r["peer_wire_bytes"],
                      nar_bytes_origin=r["origin_bytes"], nar_bytes_peer=r["peer_bytes"],
                      local_hits=r["local_hits"])
+            predicted.append(r["predicted_bytes"])
+            needed.append(sum(x["narSize"] for x in cluster.manifest(s["label"])["paths"]))
+            reused.append(needed[-1] - r["origin_bytes"] - r["peer_bytes"])
+        elif s["pod"] in moved:
+            origin, peer, hits, size = moved[s["pod"]]
+            p.update(bytes_origin=origin, bytes_peer=peer, local_hits=hits)
+            needed.append(size)
+            reused.append(size - origin - peer)
         pods.append(p)
+    util = [(cpu1[n][0] - b) / (cpu1[n][1] - t) for n, (b, t) in cpu0.items()]
+    whole = len(needed) == len(pods)  # else a pod's bytes are unknown, and so are the sums
+    metrics = {
+        "predicted_bytes": sum(predicted) if whole and predicted else None,
+        "fetched_bytes": sum(p["nar_bytes_origin"] + p["nar_bytes_peer"] for p in pods) if whole and predicted else None,
+        "cache_hit_ratio": round(sum(reused) / sum(needed), 4) if whole else None,
+        "warmest_cpu": round(max(util), 4), "balance_std": round(statistics.pstdev(util), 4),
+        "store_bytes": disk1[0] - disk0[0], "image_store_bytes": disk1[1] - disk0[1],
+    }
     gapped = scenario != "burst" and len(tr.WORKLOADS[w]["trace"][scenario]) > 1
-    spec = cluster.spec
     doc = {
         "schema": results.SCHEMA,
         "run": {
@@ -479,7 +621,7 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
             "repetition": repetition, "seed": seed, "commit": commit or _commit(),
         },
         "pods": pods,
-        "cluster": {k: None for k in results.CLUSTER_KEYS},
+        "cluster": metrics,
     }
     results.validate(doc)
     path = os.path.join(out, f"{run_id}.json")
@@ -531,7 +673,10 @@ def main(argv=None):
     c.add_argument("--arm", action="append", choices=list(SCHEDULER))
     a = p.parse_args(argv)
     with open(a.cluster) as fh:
-        cluster = Cluster(json.load(fh))
+        spec = json.load(fh)
+    # The host keys hack/provision.py put on the nodes, next to its file.
+    known = os.path.join(os.path.dirname(os.path.abspath(a.cluster)), "known_hosts")
+    cluster = Cluster(spec, node_exec=(lambda n, cmd: _ssh(n, cmd, known)) if os.path.exists(known) else None)
     os.makedirs(a.out, exist_ok=True)
     if a.cmd == "run":
         print(run(cluster, a.arm, a.granularity, a.scenario, a.seed, a.repetition, a.store_state,

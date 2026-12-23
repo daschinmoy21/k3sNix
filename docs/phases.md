@@ -167,7 +167,7 @@ Box 6, benchmark. Build items:
 - [x] Harness with adapters for B0 through B5 (arms in
       [evaluation.md](./evaluation.md#arms)); one command per backend
       (`hack/harness.py`; B5s waits for #55)
-- [ ] OCI bytes per pod from the registry, and the cluster metrics, in the
+- [x] OCI bytes per pod from the registry, and the cluster metrics, in the
       harness's result files (#64)
 - [x] Store procedures as scripts, not prose: cold node, warm node, skew
       constructed from a real v1 deploy, and per-run store snapshots published
@@ -182,8 +182,9 @@ Box 6, benchmark. Build items:
       (`hack/results.py`)
 - [x] Randomized backend order and repeated runs (#59)
 - [ ] netcup and gcp clusters provisioned by script, with RTT and bandwidth
-      measured (`hack/provision.py`, #62; written and checked locally, not
-      yet run on real machines)
+      measured (`hack/provision.py`, #62; gcp done 2026-12-23, 0.302 ms
+      median RTT and 9.4 Gbit/s lowest between four n2-standard-4 nodes;
+      netcup not yet run)
 - [ ] Crossover sweeps against B2 and B4 that name the region where store-path
       scoring wins and the region where it does not
 
