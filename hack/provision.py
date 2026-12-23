@@ -289,6 +289,13 @@ def install(a):
         run(["nixos-anywhere", "--flake", f"{flake}#{n['name']}", "--extra-files",
              os.path.join(d, "extra", n["name"]), "--target-host", target], stream=True)
     for n in c["nodes"]:
+        # nixos-anywhere returns while the node it installed still reboots.
+        for _ in range(60):
+            if answers(["ssh", *ssh_opts(c), "-o", "ConnectTimeout=10", n["ssh"], "true"]):
+                break
+            time.sleep(5)
+        else:
+            raise SystemExit(f"{n['name']} did not come back after its install; rerun install {c['name']}")
         n["cpus"] = int(ssh(c, n, "nproc"))
         n["memory_mib"] = int(re.search(r"MemTotal:\s+(\d+)", ssh(c, n, "cat /proc/meminfo")).group(1)) // 1024
     save(c)

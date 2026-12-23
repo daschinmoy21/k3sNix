@@ -47,6 +47,7 @@ class Fake:
         # Hosts that answer on their pinned key, and hosts whose bootstrap
         # login is gone because an install stopped in the kexec installer.
         self.installed, self.in_installer = set(), set()
+        self.rebooting = {}  # host: how many more logins fail while it reboots
 
     def __call__(self, args, input=None, env=None, stream=False):
         self.calls.append((args, env))
@@ -79,6 +80,9 @@ class Fake:
             return ""
         if cmd == "ssh":
             remote, host = args[-1], args[-2].split("@")[1]
+            if self.rebooting.get(host):
+                self.rebooting[host] -= 1
+                raise SystemExit("ssh: connect to host port 22: Connection timed out")
             if remote == "true" and ("StrictHostKeyChecking=yes" in args and host not in self.installed
                                      or "StrictHostKeyChecking=yes" not in args and host in self.in_installer):
                 raise SystemExit("ssh ... failed (255)")
@@ -202,6 +206,20 @@ class Provision(unittest.TestCase):
                          ["root@203.0.113.11", "k3snix@203.0.113.12", "k3snix@203.0.113.13"])
         for args in self.commands("ssh"):
             self.assertIn("BatchMode=yes", args)  # never stop at a password prompt
+
+    def test_install_waits_for_the_last_node_to_come_back_from_its_reboot(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.rebooting["203.0.113.13"] = 0
+        real = self.fake.__call__
+
+        def fake(args, input=None, env=None, stream=False):
+            out = real(args, input, env, stream)
+            if args[0] == "nixos-anywhere" and "203.0.113.13" in args[-1]:
+                self.fake.rebooting["203.0.113.13"] = 3  # still rebooting when nixos-anywhere returns
+            return out
+        provision.run = fake
+        self.main("install", "g")
+        self.assertEqual(self.cluster("g")["nodes"][3]["cpus"], 4)
 
     def test_measure_records_median_rtt_and_lowest_bandwidth(self):
         self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
