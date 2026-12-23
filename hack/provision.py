@@ -191,12 +191,13 @@ def gcp_create(a):
 def gcp_delete(a):
     c = load(a.name)
     g = c["gcp"]
-    where = [f"--project={g['project']}", f"--zone={g['zone']}"]
+    project = f"--project={g['project']}"
     # What exists, so a cluster whose create failed halfway is cleaned up too.
-    names = run(["gcloud", "compute", "instances", "list", *where, f"--filter=name~^{a.name}-(server|w[0-9]+)$",
-                 "--format=value(name)"]).split()
+    names = run(["gcloud", "compute", "instances", "list", project, f"--zones={g['zone']}",
+                 # Quoted: gcloud reads bare parentheses as its own and matches nothing.
+                 f'--filter=name~"^{a.name}-(server|w[0-9]+)$"', "--format=value(name)"]).split()
     if names:
-        run(["gcloud", "compute", "instances", "delete", *names, *where, "--quiet"], stream=True)
+        run(["gcloud", "compute", "instances", "delete", *names, project, f"--zone={g['zone']}", "--quiet"], stream=True)
     print(f"deleted {len(names)} VMs; clusters/{a.name} keeps the results")
 
 
