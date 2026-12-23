@@ -169,8 +169,10 @@ def _kubectl(args, stdin=None):
                           check=True).stdout
 
 
-def _ssh(node, command):
-    return subprocess.run(["ssh", node["ssh"], command], capture_output=True, text=True,
+def _ssh(node, command, known_hosts=None):
+    opts = known_hosts and ["-o", f"UserKnownHostsFile={known_hosts}", "-o", "StrictHostKeyChecking=yes",
+                            "-o", "BatchMode=yes"]
+    return subprocess.run(["ssh", *(opts or []), node["ssh"], command], capture_output=True, text=True,
                           check=True).stdout
 
 
@@ -531,7 +533,10 @@ def main(argv=None):
     c.add_argument("--arm", action="append", choices=list(SCHEDULER))
     a = p.parse_args(argv)
     with open(a.cluster) as fh:
-        cluster = Cluster(json.load(fh))
+        spec = json.load(fh)
+    # The host keys hack/provision.py put on the nodes, next to its file.
+    known = os.path.join(os.path.dirname(os.path.abspath(a.cluster)), "known_hosts")
+    cluster = Cluster(spec, node_exec=(lambda n, cmd: _ssh(n, cmd, known)) if os.path.exists(known) else None)
     os.makedirs(a.out, exist_ok=True)
     if a.cmd == "run":
         print(run(cluster, a.arm, a.granularity, a.scenario, a.seed, a.repetition, a.store_state,

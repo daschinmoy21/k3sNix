@@ -77,6 +77,19 @@ let
             (expect (lib.elem 51820 fw.allowedUDPPorts == netcup) "WireGuard port on the wrong provider")
             (expect (lib.elem 5201 fw.interfaces.${iface}.allowedTCPPorts) "iperf3 not open privately")
             (expect (!lib.elem 5201 fw.allowedTCPPorts) "iperf3 open publicly")
+            (expect (
+              !c.networking.useDHCP && c.networking.interfaces.eth0.useDHCP == true
+            ) "DHCP is not on eth0 alone, which breaks DNS on GCP")
+            (expect (c.systemd.services ? k3snix-origin == !n.worker) "the origin runs on the server alone")
+            (expect (
+              lib.elem 9877 fw.interfaces.${iface}.allowedTCPPorts == !n.worker && !lib.elem 9877 fw.allowedTCPPorts
+            ) "origin port not open privately on the server alone")
+            (expect (
+              if cluster.runtime == "docker" then
+                c.systemd.services ? k3snix-images
+              else
+                lib.length c.services.k3s.images == 2
+            ) "component images are not loaded")
           ];
           drv = builtins.unsafeDiscardStringContext c.system.build.toplevel.drvPath;
         in
