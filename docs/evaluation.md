@@ -272,7 +272,9 @@ Rules:
   `tunnel` forwards it to `localhost:6443` for `kubectl` and the harness.
 - At least one server and three workers per cluster (the paper used one and
   four).
-- The agent (9860), origin, and registry listen only on the private network.
+- The agent (9860), origin, and registry are reachable only on the private
+  network. The agent's port is a hostPort, which bypasses the firewall's port
+  list, so netcup nodes also drop new connections forwarded from `eth0`.
   Nothing is exposed on a public IP.
 - GCP clusters are created by script and deleted after each session. No spot
   VMs for measured runs.

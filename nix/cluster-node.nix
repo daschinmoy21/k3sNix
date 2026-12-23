@@ -143,6 +143,14 @@ in
       }) cfg.wireguard.peers;
     };
     networking.firewall.allowedUDPPorts = lib.optional netcup 51820;
+    # The firewall's port lists cover the host's own sockets only. A hostPort
+    # (the agent's 9860) or NodePort is forwarded to a pod instead, so without
+    # this it is open to the internet. In mangle, which runs before K3s's own
+    # FORWARD rules. GCP needs none: its VPC firewall drops these ports.
+    networking.firewall.extraCommands = lib.mkIf netcup ''
+      ip46tables -t mangle -D FORWARD -i eth0 -m conntrack --ctstate NEW -j DROP 2>/dev/null || true
+      ip46tables -t mangle -A FORWARD -i eth0 -m conntrack --ctstate NEW -j DROP
+    '';
 
     # hack/provision.py measure: ping and iperf3 between nodes, on the
     # private network only.

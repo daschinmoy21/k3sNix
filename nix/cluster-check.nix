@@ -77,6 +77,9 @@ let
             (expect (lib.elem 51820 fw.allowedUDPPorts == netcup) "WireGuard port on the wrong provider")
             (expect (lib.elem 5201 fw.interfaces.${iface}.allowedTCPPorts) "iperf3 not open privately")
             (expect (!lib.elem 5201 fw.allowedTCPPorts) "iperf3 open publicly")
+            (expect (
+              lib.hasInfix "-A FORWARD -i eth0 -m conntrack --ctstate NEW -j DROP" fw.extraCommands == netcup
+            ) "pods' hostPorts are open publicly on netcup, or blocked on GCP")
           ];
           drv = builtins.unsafeDiscardStringContext c.system.build.toplevel.drvPath;
         in
