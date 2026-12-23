@@ -70,7 +70,15 @@ def run(args, input=None, env=None, stream=False):
 def ssh_opts(c):
     """Only the host keys install put on the nodes are trusted."""
     return ["-o", f"UserKnownHostsFile={os.path.join(cluster_dir(c['name']), 'known_hosts')}",
-            "-o", "StrictHostKeyChecking=yes"]
+            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
+
+
+def answers(args):
+    try:
+        run(args)
+        return True
+    except SystemExit:
+        return False
 
 
 def ssh(c, node, command):
@@ -268,9 +276,18 @@ def install(a):
     with open(os.path.join(d, "known_hosts"), "w") as fh:
         fh.writelines(known)
     for n in c["nodes"]:
-        print(f"installing {n['name']} ({n['public_ip']}) ...", flush=True)
+        # A rerun after an interrupted install: skip nodes that finished, and
+        # one stopped in the kexec installer no longer has its bootstrap user.
+        if answers(["ssh", *ssh_opts(c), n["ssh"], "true"]):
+            print(f"{n['name']} is already installed", flush=True)
+            continue
+        target = n["bootstrap_ssh"]
+        if not answers(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+                        "-o", "UserKnownHostsFile=/dev/null", target, "true"]):
+            target = f"root@{n['public_ip']}"
+        print(f"installing {n['name']} ({n['public_ip']}) as {target} ...", flush=True)
         run(["nixos-anywhere", "--flake", f"{flake}#{n['name']}", "--extra-files",
-             os.path.join(d, "extra", n["name"]), "--target-host", n["bootstrap_ssh"]], stream=True)
+             os.path.join(d, "extra", n["name"]), "--target-host", target], stream=True)
     for n in c["nodes"]:
         n["cpus"] = int(ssh(c, n, "nproc"))
         n["memory_mib"] = int(re.search(r"MemTotal:\s+(\d+)", ssh(c, n, "cat /proc/meminfo")).group(1)) // 1024

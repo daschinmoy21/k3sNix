@@ -44,6 +44,9 @@ class Fake:
     def __init__(self, fail_create=False):
         self.calls, self.fail_create, self.vms = [], fail_create, []
         self.rules = DEFAULT_VPC_RULES
+        # Hosts that answer on their pinned key, and hosts whose bootstrap
+        # login is gone because an install stopped in the kexec installer.
+        self.installed, self.in_installer = set(), set()
 
     def __call__(self, args, input=None, env=None, stream=False):
         self.calls.append((args, env))
@@ -71,8 +74,14 @@ class Fake:
                 with open(f, "w") as fh:
                     fh.write(text)
             return ""
+        if cmd == "nixos-anywhere":
+            self.installed.add(args[args.index("--target-host") + 1].split("@")[1])
+            return ""
         if cmd == "ssh":
-            remote = args[-1]
+            remote, host = args[-1], args[-2].split("@")[1]
+            if remote == "true" and ("StrictHostKeyChecking=yes" in args and host not in self.installed
+                                     or "StrictHostKeyChecking=yes" not in args and host in self.in_installer):
+                raise SystemExit("ssh ... failed (255)")
             if remote == "nproc":
                 return "4\n"
             if remote.startswith("cat /proc/meminfo"):
@@ -178,10 +187,21 @@ class Provision(unittest.TestCase):
         known = read(os.path.join(d, "known_hosts")).splitlines()
         self.assertEqual(known[0], "198.51.100.1 ssh-ed25519 AAAAs.host")
         for args in self.commands("ssh"):
-            self.assertIn("StrictHostKeyChecking=yes", args)
+            if args[-1] != "true":  # only the bootstrap login probe runs before the host key is known
+                self.assertIn("StrictHostKeyChecking=yes", args)
         c = self.cluster("n")
         self.assertEqual((c["nodes"][0]["cpus"], c["nodes"][0]["memory_mib"]), (4, 16000))
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, "kubeconfig")).st_mode), 0o600)
+
+    def test_install_resumes_after_an_interrupted_run(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.fake.installed.add("203.0.113.10")  # the server finished
+        self.fake.in_installer.add("203.0.113.11")  # w1 stopped in the kexec installer
+        self.main("install", "g")
+        self.assertEqual([a[a.index("--target-host") + 1] for a in self.commands("nixos-anywhere")],
+                         ["root@203.0.113.11", "k3snix@203.0.113.12", "k3snix@203.0.113.13"])
+        for args in self.commands("ssh"):
+            self.assertIn("BatchMode=yes", args)  # never stop at a password prompt
 
     def test_measure_records_median_rtt_and_lowest_bandwidth(self):
         self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
