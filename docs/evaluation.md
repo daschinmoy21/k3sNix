@@ -270,6 +270,12 @@ Rules:
   and records the median RTT and the lowest bandwidth in the cluster file,
   which is also the harness's. The API server listens only privately;
   `tunnel` forwards it to `localhost:6443` for `kubectl` and the harness.
+  `deploy` applies the manifests of `deploy/` that the cluster's arm needs,
+  so run it after `install` and after every `switch`; the nodes carry the
+  images. The origin runs on the server, next to the registry, so host-store
+  and OCI bytes leave the same machine. The agent runs on the workers only:
+  on the server it would find the origin's closures in its own store and
+  serve them as peer bytes.
   Rerunning `install` after an interrupted run skips the nodes that
   finished and installs a node left in the kexec installer as root.
 
