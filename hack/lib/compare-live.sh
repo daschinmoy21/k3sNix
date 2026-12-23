@@ -8,6 +8,7 @@ want() { # want NODE TARGET DELIVERY FIELD -> model value
 }
 
 served() { curl -sf "$origin/metrics" | awk '$1 == "k3snix_nar_bytes_served" { print $2 }'; }
+wire_served() { curl -sf "$origin/metrics" | awk '$1 == "k3snix_nar_wire_bytes_served" { print $2 }'; }
 ncopy() { # ncopy STORE-ROOT LABEL
   nix copy --from "$origin" --to "$1" --option substituters "" \
     --option trusted-public-keys "$pub" \

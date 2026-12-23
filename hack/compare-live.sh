@@ -4,8 +4,9 @@
 # client, on the same workloads and the same three simulated nodes:
 #
 #   nix   a stock `nix copy` pulls from a signed, catalog-only k3snix-agent
-#         origin into a node store; bytes come from the agent's
-#         k3snix_nar_bytes_served counter.
+#         origin into a node store. The origin serves gzip, the codec of the
+#         registry's layers (#44); bytes come from the agent's
+#         k3snix_nar_bytes_served and k3snix_nar_wire_bytes_served counters.
 #   oci   a stock `docker pull` (Docker Engine, in a Docker-in-Docker node)
 #         pulls from a registry:2 origin; bytes come from the registry's
 #         access log (layer blob GETs).
@@ -82,7 +83,7 @@ export XDG_CACHE_HOME="$tmp/xdg-cache"
 nix key generate-secret --key-name k3snix-cmp-1 >"$tmp/key"
 pub=$(nix key convert-secret-to-public <"$tmp/key")
 env PATH= "$bin/k3snix-agent" -listen "127.0.0.1:$AGENT_PORT" -store /nix/store \
-  -catalog "$cat_dir" -catalog-only -sign-key-file "$tmp/key" >"$tmp/agent.log" 2>&1 &
+  -catalog "$cat_dir" -catalog-only -nar-compression gzip -sign-key-file "$tmp/key" >"$tmp/agent.log" 2>&1 &
 agent_pid=$!
 origin="http://127.0.0.1:$AGENT_PORT"
 curl -sf --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null "$origin/healthz" ||
@@ -97,15 +98,17 @@ for n in $nodes; do
     seeded=$(valid "$root")
     want_seeded=$(for h in $(holds "$n"); do jq -r '.paths[].path' "$cat_dir/$h.json"; done | sort -u)
     [ "$seeded" = "$want_seeded" ] || fail "nix $n/$t: seeded store differs from what $n holds"
-    b0=$(served)
+    b0=$(served) w0=$(wire_served)
     ncopy "$root" "$t"
-    got=$(($(served) - b0))
+    got=$(($(served) - b0)) got_wire=$(($(wire_served) - w0))
     new=$(comm -13 <(echo "$seeded") <(valid "$root") | grep -c . || true)
     model_raw=$(want "$n" "$t" nix .raw.missing)
+    model_wire=$(want "$n" "$t" nix .gzip.missing)
     model_units=$(want "$n" "$t" nix .units.missing)
     [ "$got" = "$model_raw" ] || fail "nix $n/$t: origin sent $got NAR bytes, model says $model_raw"
+    [ "$got_wire" = "$model_wire" ] || fail "nix $n/$t: origin sent $got_wire gzip bytes, model says $model_wire"
     [ "$new" = "$model_units" ] || fail "nix $n/$t: $new new paths, model says $model_units"
-    printf 'nix\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$t" "$model_raw" "$got" "$got" "$new" >>"$results"
+    printf 'nix\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$t" "$model_raw" "$got" "$got_wire" "$new" >>"$results"
     chmod -R u+w "$root" && rm -rf "$root"
   done
 done

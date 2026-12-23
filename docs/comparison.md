@@ -190,9 +190,15 @@ not fit the fetcher's 5 s narinfo timeout on a big path, and Nix treats them
 as optional. `k3snix_nar_bytes_served`, `k3snix_origin_bytes` and
 `k3snix_fetch_peer_bytes` still count NAR bytes; the `*_wire_bytes` counters
 count what crossed the network. The benchmark cluster serves gzip
-([evaluation.md](./evaluation.md#clusters)); these tables are not yet rerun with it. Churn is
-zero-filled and compresses almost away; real coreutils gives the meaningful
-compression comparison. Equal-compressor gzip numbers remain in the model.
+([evaluation.md](./evaluation.md#clusters)).
+
+This cluster run was not repeated with gzip. Its placements would not change,
+since they are scored by NAR bytes, but its k3snix wire column would. The
+[isolated transfers](#live-results), which were repeated, give what each
+k3snix choice above sends with gzip: 780, 1,247 and 1,793 bytes for churn-v2
+to v4, 4,969,140 for share-b, 169 for unrelated-a and 204 for unrelated-b.
+Churn is zero-filled and compresses almost away; real coreutils (share-b)
+gives the meaningful compression comparison.
 
 ## How to reproduce
 
@@ -378,10 +384,10 @@ workloads.
 
 | | Nix side | OCI side |
 |---|---|---|
-| Origin | `k3snix-agent -catalog-only`, signed narinfo | `registry:2`, images pushed from their Nix-built archives with `skopeo` |
+| Origin | `k3snix-agent -catalog-only -nar-compression=gzip`, signed narinfo | `registry:2`, images pushed from their Nix-built archives with `skopeo` |
 | Client | stock `nix copy` | stock `docker pull` in a Docker-in-Docker daemon (Docker Engine 29) |
 | Node | a fresh, empty Nix store directory | a fresh dind daemon with an empty image store |
-| Bytes measured at | the origin: `k3snix_nar_bytes_served` | the origin: the registry's access log (`http.response.written` of layer blob GETs) |
+| Bytes measured at | the origin: `k3snix_nar_bytes_served` and `k3snix_nar_wire_bytes_served` | the origin: the registry's access log (`http.response.written` of layer blob GETs) |
 | Also checked | the new valid paths in the store | the exact set of blobs fetched |
 
 For each of the 3 nodes and 8 targets (and, on the OCI side, both
@@ -393,8 +399,8 @@ granularities), the script:
 3. reads the origin's counter, pulls the target, and reads the counter
    again;
 4. requires the difference to equal the model:
-   - Nix: NAR bytes equal to the model's raw missing bytes, and new paths
-     equal to the model's missing path count;
+   - Nix: NAR bytes equal to the model's raw missing bytes, bytes sent equal
+     to its gzip missing bytes, and new paths equal to its missing path count;
    - OCI: the blob set the registry sent equal to the layers the target has
      and the seed images lack (by diffID); the uncompressed size of the
      content layers among them equal to the model's raw missing bytes; and
@@ -418,27 +424,26 @@ granularities), the script:
 - **The Nix side never talks to Docker.**
 - **Real Docker, not a shim.** The script requires `docker version` to report
   a Docker Engine server and fails on Podman. On this machine Docker Engine
-  29.8.1 is the system daemon and `podman.dockerCompat` is off.
+  is the system daemon and `podman.dockerCompat` is off.
 
 ### Live results
 
-Run on 2026-10-21 (Docker Engine 29.8.1 host, `docker:29-dind` nodes
-reporting Docker 29.9.1 with the containerd image store, `registry:2` 2.8.3,
-Nix 2.35.2): **72 of 72 transfers matched the model exactly**, 24 by `nix copy`
+Run on 2026-12-23 with gzip on both sides (Docker Engine 29.10.1 host,
+`docker:29-dind` nodes with Docker 29.10.2, `registry:2` 2.8.3, Nix 2.34.8): **72 of 72 transfers matched the model exactly**, 24 by `nix copy`
 and 48 by `docker pull`.
 
 Selected rows (bytes; "wire" is what the origin actually sent):
 
 | Design | Node → target | Model (raw) | Live (raw) | Live (wire) | Units fetched |
 |---|---|---|---|---|---|
-| nix | churn-v1 → churn-v2 | 206,248 | 206,248 | 206,248 | 3 paths |
+| nix | churn-v1 → churn-v2 | 206,248 | 206,248 | 780 | 3 paths |
 | oci-fine | churn-v1 → churn-v2 | 235,520 | 235,520 | 1,036 | 3 layers |
 | oci-coarse | churn-v1 → churn-v2 | 8,601,600 | 8,601,600 | 12,372 | 1 layer |
-| nix | hello → coreutils | 13,334,096 | 13,334,096 | 13,334,096 | 6 paths |
+| nix | hello → coreutils | 13,334,096 | 13,334,096 | 4,969,140 | 6 paths |
 | oci-fine | hello → coreutils | 13,475,840 | 13,475,840 | 5,114,584 | 6 layers |
 | oci-coarse | hello → coreutils | 51,793,920 | 51,793,920 | 19,008,241 | 1 layer |
-| nix | empty → coreutils | 51,052,016 | 51,052,016 | 51,052,016 | 10 paths |
-| oci-fine | empty → coreutils | 51,855,360 | 51,855,360 | 19,011,769 | 10 layers |
+| nix | empty → coreutils | 51,052,016 | 51,052,016 | 18,138,668 | 10 paths |
+| oci-fine | empty → coreutils | 51,855,360 | 51,855,360 | 19,014,255 | 10 layers |
 
 What each column proves:
 
@@ -449,29 +454,36 @@ What each column proves:
   bytes ("live wire"). The script requires that set to be exactly the layers
   the model says are missing, and the wire bytes to equal the sizes in the
   pushed manifest. "Live raw" is the uncompressed tar size of exactly those
-  blobs. On an empty node the wire total also includes the 103-byte gzipped
-  path-less layer (for example 385 against 282 bytes for unrelated-a), which
+  blobs. On an empty node the wire total also includes the 2,589-byte gzipped
+  path-less layer (for example 2,871 against 282 bytes for unrelated-a), which
   a node holding any image already has.
 
-**Wire bytes differ because of compression, not sharing.** The registry sends
-gzipped layers, and the k3snix agent currently serves NARs uncompressed. For
-real software (coreutils on the hello node) that is 13.3 MB from the agent
-against 5.1 MB from the registry. For the zero-filled churn payloads the gap
-is extreme: 206 KB against 1 KB. With the same compressor on both sides (the
-gzip columns of the model), fine layers and NARs are within 0.1%. **Serving
-compressed NARs** (`Compression: zstd` or `xz` in the narinfo, as
-`cache.nixos.org` does) is therefore a Phase 2 item: without it, the wire
-comparison against a registry is unfair to k3snix.
+**With the same codec, sharing decides the wire bytes.** Both origins serve
+gzip: the agent compresses with Go's `compress/gzip` at its default level,
+skopeo compressed the layers when it pushed them. Every gzip byte count on
+the Nix side also equals the model's. For real software, coreutils on the
+hello node:
+
+- K3sNix sends 4,969,140 bytes and fine layers 5,114,584, so 2.8% less. That
+  is mostly the compressor, not content: with one compressor on both sides
+  the model gives 4,969,140 and 4,972,954, within 0.1%.
+- One coarse layer sends 19,008,241 bytes, 3.8 times as much, because it
+  shares nothing.
+
+So store paths reuse as much as the best possible layering, and far more than
+a flattened image. The churn rows are a control only: their payloads are
+zeros and compress almost to nothing. These are bytes, not startup times.
+
+The first run (2026-10-21) served uncompressed NARs, and its wire column
+showed 13.3 MB against the registry's 5.1 MB for the same coreutils update.
+Its table is in the git history of the file below. The raw columns and the
+unit counts of the two runs are identical.
 
 The [saved 72-transfer table](./evidence/compare-live.tsv) is also printed
-by the script; `K3SNIX_CMP_OUT=file` saves another run as TSV.
-
-In that historical table, `model raw`, `live raw` and `units` cover workload
-content only; `live wire` includes the path-less overhead blob on empty
-Docker nodes. These columns deliberately describe different scopes. Future
-script output labels them `model content raw`, `live content raw`,
-`content units` and `live whole-image wire` to make that distinction explicit.
-The 192-measurement main table uses whole-image raw and wire sizes throughout.
+by the script; `K3SNIX_CMP_OUT=file` saves another run as TSV. Its `content`
+columns cover workload content only; `live whole-image wire` includes the
+path-less overhead blob on empty Docker nodes. The 192-measurement main table
+uses whole-image raw and wire sizes throughout.
 
 ## Limits
 
@@ -505,9 +517,9 @@ The 192-measurement main table uses whole-image raw and wire sizes throughout.
   shared layers and lose sharing; it is not modelled here.
 - **Synthetic churn.** The churn payloads are zeros. Raw bytes are
   meaningful; their gzip sizes are not.
-- **Wire compression differs between the stacks.** The registry sends layers
-  gzipped by skopeo, while the agent sends NARs uncompressed. The gzip
-  columns compare the two with one compressor; the live table reports what
-  each stack actually sent.
+- **The compressors differ between the stacks.** The registry sends layers
+  gzipped by skopeo, the agent NARs gzipped by Go's default level (and in the
+  192-measurement run, uncompressed). The gzip columns compare the two with
+  one compressor; the live table reports what each stack actually sent.
 - **Metadata is left out.** narinfo on one side, manifests and config blobs on
   the other: a few hundred bytes to a few KiB per workload.

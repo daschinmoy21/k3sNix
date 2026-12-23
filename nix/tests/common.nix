@@ -18,7 +18,7 @@
     systemd.services.k3snix-origin = {
       wantedBy = [ "multi-user.target" ];
       path = [ pkgs.nix ];
-      serviceConfig.ExecStart = "${k3snix}/bin/k3snix-agent -listen=:9877 -store=/nix/store -catalog=${closures}/manifests -catalog-only";
+      serviceConfig.ExecStart = "${k3snix}/bin/k3snix-agent -listen=:9877 -store=/nix/store -catalog=${closures}/manifests -catalog-only -nar-compression=gzip";
     };
   };
 

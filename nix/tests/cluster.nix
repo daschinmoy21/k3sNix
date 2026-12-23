@@ -277,6 +277,7 @@ pkgs.testers.runNixOSTest {
             "curl -sSf -X POST http://127.0.0.1:9860/v1/fetch -d '{\"label\":\"share-a\"}'"))
         print(json.dumps({k: v for k, v in r.items() if k != "fetched"}))
         assert r["fetched_bytes"] > 0 and r["origin_bytes"] == r["fetched_bytes"] and r["peer_bytes"] == 0, r
+        assert 0 < r["origin_wire_bytes"] < r["origin_bytes"], r  # gzip (#44)
 
     with subtest("k3snix arm: a closure only one worker holds is placed there"):
         r = json.loads(workers[warm].succeed(
@@ -352,6 +353,7 @@ pkgs.testers.runNixOSTest {
         r = init_reply("hello-default")
         print(json.dumps({k: v for k, v in r.items() if k != "fetched"}))
         assert r["fetched_bytes"] > 0 and r["peer_bytes"] == r["fetched_bytes"] and r["origin_bytes"] == 0, r
+        assert 0 < r["peer_wire_bytes"] < r["peer_bytes"], r  # gzip (#44)
         assert metric(cold, "k3snix_fetch_peer_bytes") == r["peer_bytes"]
         assert sum(metric(w, "k3snix_nar_bytes_served") - n for w, n in served.items()) >= r["peer_bytes"], served
         # Gate 5: the store diff shows the whole closure, valid.
