@@ -12,6 +12,7 @@ import re
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -223,6 +224,20 @@ class ScaleBytes(unittest.TestCase):
         m = re.search(r"DefaultScaleBytes\s*=\s*(\d+) << (\d+)", src)
         self.assertIsNotNone(m, "DefaultScaleBytes not found in extender.go")
         self.assertEqual(harness.EXTENDER_DEFAULT_SCALE_BYTES, int(m[1]) << int(m[2]))
+
+
+class PinnedSsh(unittest.TestCase):
+    def test_ssh_trusts_only_the_given_known_hosts(self):
+        calls, real = [], harness.subprocess.run
+        harness.subprocess.run = lambda args, **kw: calls.append(args) or types.SimpleNamespace(stdout="")
+        try:
+            harness._ssh({"ssh": "root@n"}, "true", "/c/known_hosts")
+            harness._ssh({"ssh": "root@n"}, "true")
+        finally:
+            harness.subprocess.run = real
+        self.assertIn("UserKnownHostsFile=/c/known_hosts", calls[0])
+        self.assertIn("StrictHostKeyChecking=yes", calls[0])
+        self.assertEqual(calls[1], ["ssh", "root@n", "true"])
 
 
 class ExtenderArgs(unittest.TestCase):

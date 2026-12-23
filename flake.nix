@@ -347,6 +347,17 @@
           self.nixosModules.node
           ./nix/cluster-node.nix
         ];
+        _module.args.k3snixComponents = {
+          inherit k3snix;
+          images = [
+            imageNix
+            imageLrscheduler
+          ];
+          catalogs = {
+            ci = closures;
+            bench = closuresBench;
+          };
+        };
       };
 
       # One NixOS configuration per node of a cluster file written by

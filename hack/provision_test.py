@@ -80,6 +80,10 @@ class Fake:
             return ""
         if cmd == "ssh":
             remote, host = args[-1], args[-2].split("@")[1]
+            if input is not None:
+                self.applied = input
+            if remote.endswith("version -o json"):
+                return json.dumps({"serverVersion": {"gitVersion": "v1.36.4+k3s1"}})
             if self.rebooting.get(host):
                 self.rebooting[host] -= 1
                 raise SystemExit("ssh: connect to host port 22: Connection timed out")
@@ -241,6 +245,42 @@ class Provision(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", rebuilds[0][1]["NIX_SSHOPTS"])
         self.assertTrue(any("k3snix.io/arm=vanilla" in a[-1] for a in self.commands("ssh")))
         self.assertEqual(self.cluster("g")["arm"], "vanilla")
+
+    def test_switch_does_not_build_the_revision_of_the_first_install(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        self.main("switch", "g", "--arm", "vanilla")
+        lock = os.path.join(provision.cluster_dir("g"), "flake", "flake.lock")
+        with open(lock, "w") as fh:
+            fh.write("{}")
+        self.main("switch", "g", "--arm", "lrscheduler")
+        self.assertFalse(os.path.exists(lock))
+
+    def test_deploy_applies_what_the_arm_needs(self):
+        self.main("gcp-create", "g", "--project", "p", "--zone", "z", "--ssh-key", self.key)
+        c = self.cluster("g")
+        c["catalog"] = os.path.join(self.tmp, "manifests")
+        os.makedirs(c["catalog"])
+        with open(os.path.join(c["catalog"], "a.json"), "w") as fh:
+            fh.write('{"root": "/nix/store/x"}')
+        provision.save(c)
+        self.main("deploy", "g")
+        out = self.fake.applied
+        self.assertIn("-origin=http://10.128.0.2:9877\n", out)
+        self.assertIn("value: 10.128.0.2:5000\n", out)
+        self.assertIn("registry.k8s.io/kube-scheduler:v1.36.4\n", out)
+        self.assertNotIn("k3snix:dev", out)
+        # An agent on the server would serve the origin's paths as a peer.
+        self.assertNotIn("tolerations", out)
+        cms = [json.loads(d) for d in out.split("\n---\n") if d.startswith("{")]
+        self.assertEqual([(m["metadata"]["name"], m["data"]) for m in cms],
+                         [(n, {"a.json": '{"root": "/nix/store/x"}'}) for n in ("k3snix-catalog", "k3snix-scheduler-catalog")])
+        self.assertFalse(any(" delete " in a[-1] for a in self.commands("ssh")))
+
+        self.main("switch", "g", "--arm", "vanilla")
+        self.main("deploy", "g")
+        self.assertIn("lrscheduler:nix", self.fake.applied)
+        self.assertNotIn("k3snix-agent", self.fake.applied)
+        self.assertTrue(any("delete --ignore-not-found ds/k3snix-agent" in a[-1] for a in self.commands("ssh")))
 
     def test_gcp_create_refuses_a_vpc_without_the_rules_before_making_vms(self):
         self.fake.rules = [r for r in DEFAULT_VPC_RULES if r["name"] != "default-allow-internal"]
