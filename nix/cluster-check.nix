@@ -74,6 +74,9 @@ let
             (expect (
               !netcup || lib.length c.networking.wireguard.interfaces.wg0.peers == 3
             ) "WireGuard peers are not the other three nodes")
+            (expect (
+              lib.hasInfix "-A FORWARD -i eth0 -m conntrack --ctstate NEW -j DROP" fw.extraCommands == netcup
+            ) "pods' hostPorts are open publicly on netcup, or blocked on GCP")
             (expect (lib.elem 51820 fw.allowedUDPPorts == netcup) "WireGuard port on the wrong provider")
             (expect (lib.elem 5201 fw.interfaces.${iface}.allowedTCPPorts) "iperf3 not open privately")
             (expect (!lib.elem 5201 fw.allowedTCPPorts) "iperf3 open publicly")
