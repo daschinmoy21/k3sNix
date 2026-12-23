@@ -99,8 +99,17 @@
                 assert d["run"]["scale_bytes"] == 0, d["run"]
             for p in d["pods"]:
                 assert p["ready_s"] is not None, (d["run"]["b"], p)
+                assert None not in (p["bytes_origin"], p["bytes_peer"], p["local_hits"]), (d["run"]["b"], p)
                 if d["run"]["arm"] in harness.HOST_STORE:
-                    assert p["bytes_origin"] is not None and p["nar_bytes_origin"] is not None, p
+                    assert p["nar_bytes_origin"] is not None, p
+            # #64: every arm reports its bytes and the cluster metrics.
+            m, moved = d["cluster"], sum(p["bytes_origin"] + p["bytes_peer"] for p in d["pods"])
+            host_store = d["run"]["arm"] in harness.HOST_STORE
+            assert moved > 0 and 0 <= m["cache_hit_ratio"] < 1, d
+            assert 0 < m["warmest_cpu"] <= 1 and m["balance_std"] >= 0, d
+            assert m["store_bytes" if host_store else "image_store_bytes"] > 0, d
+            assert (m["predicted_bytes"], m["fetched_bytes"]) == (None, None) if not host_store \
+                else m["predicted_bytes"] >= m["fetched_bytes"] > 0, d
         print(res.table(docs))
   '';
 }

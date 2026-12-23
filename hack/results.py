@@ -34,10 +34,11 @@ Schema "k3snix-result/1". A null number means the run could not measure it.
                "bytes_origin", "bytes_peer" (bytes on the network: gzip
                layers or NARs as sent), "nar_bytes_origin",
                "nar_bytes_peer" (uncompressed NAR bytes; null for the OCI
-               arms), "local_hits"}],
+               arms), "local_hits" (store paths, or image layers)}],
      "cluster": {"balance_std", "warmest_cpu", "predicted_bytes",
-                 "fetched_bytes", "cache_hit_ratio", "store_bytes",
-                 "image_store_bytes"}}
+                 "fetched_bytes" (null for the OCI arms), "cache_hit_ratio",
+                 "store_bytes", "image_store_bytes"}}
+                 (docs/evaluation.md, Metrics, defines each)
 """
 
 import argparse

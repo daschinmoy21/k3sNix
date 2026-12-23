@@ -167,7 +167,7 @@ Box 6, benchmark. Build items:
 - [x] Harness with adapters for B0 through B5 (arms in
       [evaluation.md](./evaluation.md#arms)); one command per backend
       (`hack/harness.py`; B5s waits for #55)
-- [ ] OCI bytes per pod from the registry, and the cluster metrics, in the
+- [x] OCI bytes per pod from the registry, and the cluster metrics, in the
       harness's result files (#64)
 - [x] Store procedures as scripts, not prose: cold node, warm node, skew
       constructed from a real v1 deploy, and per-run store snapshots published

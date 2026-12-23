@@ -298,6 +298,79 @@ class ShapeTest(unittest.TestCase):
             harness.shape(c)
 
 
+def dig(c):
+    return "sha256:" + c * 64
+
+
+class OciBytes(unittest.TestCase):
+    """churn-v1 is held by w1 before the run. v1 and v2 share the base layer b."""
+
+    MANIFESTS = {"v1": {"config": {"digest": dig("1"), "size": 5},
+                        "layers": [{"digest": dig("b"), "size": 100}, {"digest": dig("c"), "size": 10}]},
+                 "v2": {"config": {"digest": dig("2"), "size": 6},
+                        "layers": [{"digest": dig("b"), "size": 100}, {"digest": dig("d"), "size": 20}]}}
+    HELD = {"w1": {"v1"}, "w2": set()}
+
+    def test_the_registry_log_gives_bytes_per_node_and_blob(self):
+        # Lines as registry 3.1.1 writes them, the structured line included.
+        def line(ip, method, what, status, n):
+            return f'{ip} - - [23/Dec/2026:15:20:10 +0530] "{method} /v2/k3snix-oci/{what} HTTP/1.1" {status} {n} "" "containerd/v2.3.5"\n'
+        blob = f"v2/blobs/{dig('d')}"
+        log = (line("10.0.0.2", "HEAD", blob, 200, 0) + line("10.0.0.2", "GET", "v2/manifests/fine", 200, 900)
+               + f'time="x" level=info msg="response completed" http.request.uri="/v2/k3snix-oci/{blob}" http.response.written=20\n'
+               + line("10.0.0.2", "GET", blob, 206, 15) + line("10.0.0.2", "GET", blob, 206, 5)
+               + line("10.0.0.2", "GET", blob, 404, 157) + line("10.0.0.9", "GET", blob, 200, 20))
+        nodes = {"items": [{"metadata": {"name": n}, "status": {"addresses": [
+            {"type": "Hostname", "address": n}, {"type": "InternalIP", "address": ip}]}}
+            for n, ip in (("s", "10.0.0.1"), ("w1", "10.0.0.2"))]}
+        calls = []
+
+        def node_exec(n, cmd):
+            calls.append((n["name"], cmd))
+            return "-- cursor: s=ab;i=1\n" if "--show-cursor" in cmd else log
+        spec = dict(SPEC, nodes=[dict(SPEC["nodes"][0], name="w1"), dict(SPEC["nodes"][0], name="s", worker=False)])
+        r = harness.RegistryLog(harness.Cluster(spec, kubectl=lambda a, stdin=None: json.dumps(nodes), node_exec=node_exec))
+        self.assertEqual(r.blobs(), {("w1", "v2", dig("d")): 20, ("10.0.0.9", "v2", dig("d")): 20})
+        self.assertEqual({n for n, _ in calls}, {"s"})
+        self.assertIn("'--after-cursor=s=ab;i=1'", calls[1][1])
+
+    def test_each_pull_counts_once_and_shared_layers_are_hits(self):
+        sent = {("w1", "v2", dig("2")): 6, ("w1", "v2", dig("d")): 20,
+                ("w2", "v2", dig("2")): 6, ("w2", "v2", dig("d")): 20, ("w2", "v2", dig("b")): 100}
+        placed = [("a", "w1", "v2", True), ("b", "w2", "v2", True), ("c", "w2", "v2", True), ("d", "w1", "v1", True),
+                  ("e", "w2", "v2", False)]
+        self.assertEqual(harness.oci_transfers(placed, sent, self.MANIFESTS, self.HELD),
+                         {"a": (26, 0, 1, 126), "b": (126, 0, 0, 126), "c": (0, 0, 2, 126), "d": (0, 0, 2, 115)})
+
+    def test_what_arrived_but_the_registry_did_not_send_came_from_a_peer(self):
+        # The registry sent the config and, before the peer took over, 30 bytes of b.
+        sent = {("w2", "v2", dig("2")): 6, ("w2", "v2", dig("b")): 30}
+        got = harness.oci_transfers([("a", "w2", "v2", True), ("b", "w2", "v1", True)], sent | {("w2", "v1", dig("1")): 5},
+                                    self.MANIFESTS, self.HELD,
+                                    {"w2": {dig(c) for c in "12bcd"}})
+        self.assertEqual(got, {"a": (36, 90, 0, 126), "b": (5, 10, 1, 115)})
+
+    def test_bytes_that_cannot_be_right_fail_the_run(self):
+        # A cold node's pull with nothing in the log.
+        with self.assertRaisesRegex(RuntimeError, "log is incomplete"):
+            harness.oci_transfers([("a", "w2", "v2", True)], {}, self.MANIFESTS, self.HELD)
+        # Layers sent to a node that ran no pod of that image.
+        with self.assertRaisesRegex(RuntimeError, "ran no such pod"):
+            harness.oci_transfers([("a", "w1", "v1", True)], {("w2", "v2", dig("d")): 20}, self.MANIFESTS, self.HELD)
+
+
+class ClusterMetrics(unittest.TestCase):
+    def test_cpu_counts_like_the_agent(self):
+        # internal/agent/load_test.go: idle and iowait are not busy, guest is inside user.
+        c = harness.Cluster(SPEC, node_exec=lambda n, cmd: "cpu  100 0 50 700 100 10 20 20 30 0\n")
+        self.assertEqual(harness.cpu_times(c), {"w1": (200, 1000)})
+
+    def test_disk_is_the_sum_over_the_workers(self):
+        spec = dict(TWO, nodes=TWO["nodes"] + [dict(SPEC["nodes"][0], name="s", worker=False)])
+        c = harness.Cluster(spec, node_exec=lambda n, cmd: '{"store":5,"images":7}')
+        self.assertEqual(harness.disk_use(c), (10, 14))
+
+
 class FakeCluster:
     """Pods are scheduled on the first poll after submission and Ready on
     the second; the clock moves 1 s per poll."""
