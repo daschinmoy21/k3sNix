@@ -107,10 +107,13 @@ score = round(10 × (1 − missing ÷ max(closure, scale)) × load)
 - `missing` and `closure` are uncompressed NAR bytes, although the packages
   can travel as gzip. Compressed sizes are known when a catalog is built
   (`k3snix-bench nar-gzip`), so using them would cost a scheduling request
-  nothing, but on the bench workloads they change no placement: over the 23
-  distinct pairs of nodes that hold up to three of the other closures, neither
-  the missing bytes nor the score orders one pair differently
-  (`hack/score_sizes.py`, #125). NAR sizes are also what the catalog already
+  nothing, but on the bench workloads they order no nodes differently: over the
+  23 distinct pairs of nodes that hold up to three of the other closures,
+  neither the missing bytes nor the score reverses one
+  (`hack/score_sizes.py`, #125). One of the 20 node scores changes: curl on a
+  node that holds nginx-next gets 5 instead of 6, which is 150 instead of 180
+  points at the extender's weight of 3, so a placement could differ only where
+  the other plugins' scores are that close. NAR sizes are also what the catalog already
   verifies. The bench set is small and its real closures all compress to about
   36%, so run the script again if a workload mixes packages that compress very
   differently.
