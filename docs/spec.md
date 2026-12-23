@@ -83,6 +83,13 @@ manifests from `exportReferencesGraph` on the pinned flake. A pod names its soft
   catalog does not describe needs `nix-store`; without it (e.g. a
   `-materialize=dir` agent image without Nix) the answer is 500, not empty
   `References`. Catalog paths and `-catalog-only` agents are unaffected.
+  The agents of `deploy/nix-node/` run `-catalog-only`, so they serve no other
+  path of the host's store.
+- **Limitation:** no endpoint asks for credentials (#96). Whoever reaches a
+  node's port 9860 (the private network, and every pod) can start fetches of
+  catalog closures, trigger origin probes and run `/v1/gc`, which deletes the
+  catalog paths no pod holds. That is accepted for a testbed whose network
+  and pods are trusted; anything else needs a token on those endpoints first.
 - `POST /v1/fetch {root|id|label, pod_uid}`: installs the missing paths,
   trying peers first and the origin second. A NAR is checked against the
   catalog's `narHash` and `narSize` before it becomes a store path. A peer

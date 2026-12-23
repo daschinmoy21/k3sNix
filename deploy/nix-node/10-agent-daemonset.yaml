@@ -48,6 +48,8 @@ spec:
             - -store=/host/nix/store
             - -nix-store-dir=/nix/store
             - -catalog=/catalog
+            # Not the rest of the host's store, to anyone who knows a hash (#96).
+            - -catalog-only
             - -origin=http://k3snix-origin.k3snix.svc.cluster.local:9877
             - -materialize=nix
             - -peers-dns=k3snix-agent-peers.k3snix.svc.cluster.local
