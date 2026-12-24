@@ -16,6 +16,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness  # noqa: E402
+import results  # noqa: E402
 
 SPEC = {"name": "t", "runtime": "containerd", "workloads": "ci", "registry": "10.0.0.1:5000",
         "catalog": "/nonexistent", "rtt_ms": 1, "bandwidth_mbps": 1000, "shaped_mbps": None,
@@ -45,6 +46,30 @@ class Plan(unittest.TestCase):
         self.assertEqual(harness.variants("docker", kind="p2p"), [])
         self.assertNotIn("lrscheduler-p2p", {a for a, _ in harness.variants("containerd")})
         self.assertEqual({a for a, _ in harness.variants("containerd", kind="oci")}, {"vanilla", "lrscheduler"})
+
+
+class RunName(unittest.TestCase):
+    def names(self, scenario, state, shaped, repetitions=2):
+        return [harness.run_name(scenario, b, arm, g, state, shaped, r, 1000 + r)
+                for arm, variants in results.ARMS.items() for g, b in variants.items()
+                for r in range(1, repetitions + 1)]
+
+    def test_campaigns_sharing_a_directory_keep_every_result(self):
+        names = [n for scenario, states in results.STATES.items() for state in states
+                 for shaped in (None, 5, 7.5, 10, 30) for n in self.names(scenario, state, shaped)]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_only_burst_names_its_store_state(self):
+        self.assertEqual(harness.run_name("burst", "B5", "k3snix", None, "warm", None, 1, 1001),
+                         "burst-b5-k3snix-none-warm-r1-s1001")
+        self.assertEqual(harness.run_name("churn", "B5", "k3snix", None, "cold", 7.5, 1, 1001),
+                         "churn-b5-k3snix-none-7.5mbps-r1-s1001")
+
+    def test_names_fit_a_label_value_with_the_seed_suffix(self):
+        for scenario, states in results.STATES.items():
+            for state in states:
+                for name in self.names(scenario, state, 1000):
+                    self.assertRegex(name + "-seed", r"^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])$")
 
 
 class Pods(unittest.TestCase):

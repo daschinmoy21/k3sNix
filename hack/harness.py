@@ -23,6 +23,8 @@ One run is one arm (and granularity) on one scenario (spec.md 6.4):
      before it, and changes are stamped as a `kubectl get -w` stream
      delivers them;
   5. write DIR/RUN.json in the k3snix-result/1 schema (hack/results.py).
+     RUN also names a burst's store state and the tc limit, so campaigns
+     that differ only in those can share one DIR.
 
 campaign runs every arm the cluster supports, or the --arm ones, for each
 scenario and repetition, in an order shuffled per repetition. Repetition R
@@ -421,7 +423,7 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
     b = results.ARMS[arm].get(granularity)
     if b is None:
         raise ValueError(f"{granularity!r} is not a granularity of {arm}")
-    run_id = f"{scenario}-{b.lower()}-{arm}-{granularity or 'none'}-r{repetition}-s{seed}"
+    run_id = run_name(scenario, b, arm, granularity, state, cluster.spec["shaped_mbps"], repetition, seed)
     steps = tr.trace(scenario, seed, gap, replicas, w)
     # Last of the checks: the only one that asks the cluster.
     kind = cluster.kind()
@@ -486,6 +488,16 @@ def run(cluster, arm, granularity, scenario, seed, repetition=1, store_state=Non
     with open(path, "w") as fh:
         json.dump(doc, fh, indent=1)
     return path
+
+
+def run_name(scenario, b, arm, granularity, state, shaped_mbps, repetition, seed):
+    """One run's file name, and its pods' label value (at most 63 characters)."""
+    parts = [scenario, b.lower(), arm, granularity or "none"]
+    if len(results.STATES[scenario]) > 1:
+        parts.append(state)
+    if shaped_mbps is not None:
+        parts.append(f"{shaped_mbps:g}mbps")
+    return "-".join([*parts, f"r{repetition}", f"s{seed}"])
 
 
 # internal/extender DefaultScaleBytes: what the extender scores with when
