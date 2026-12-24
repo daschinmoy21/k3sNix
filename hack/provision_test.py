@@ -123,6 +123,7 @@ class Provision(unittest.TestCase):
         self.assertEqual(rules[2:5], ["firewall-rules", "list", "--project=p"])
         self.assertIn("--provisioning-model=STANDARD", create)
         self.assertIn("--machine-type=n2-standard-4", create)
+        self.assertIn("--boot-disk-type=pd-balanced", create)
         self.assertIn("--zone=europe-west3-a", create)
         self.assertNotIn("--preemptible", create)
         self.assertEqual([a for a in create[4:] if not a.startswith("--")], ["g-server", "g-w1", "g-w2", "g-w3"])

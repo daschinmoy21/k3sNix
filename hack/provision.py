@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Provision a benchmark cluster on GCP or netcup (#62).
 
-    hack/provision.py gcp-create NAME --project P --zone Z [--machine-type T]
+    hack/provision.py gcp-create NAME --project P --zone Z [--machine-type T] [--boot-disk-type D]
         [--workers 3] --ssh-key FILE [--arm A] [--runtime R]
     hack/provision.py netcup-init NAME --server NAME=IP --worker NAME=IP ...
         --ssh-key FILE [--arm A] [--runtime R]
@@ -165,7 +165,8 @@ def gcp_create(a):
     c = new_cluster(a.name, "gcp", a.ssh_key, a.arm, a.runtime)
     names = [f"{a.name}-server"] + [f"{a.name}-w{i}" for i in range(1, a.workers + 1)]
     # Debian's guest agent makes this user, with sudo, for nixos-anywhere.
-    c["gcp"] = {"project": a.project, "zone": a.zone, "machine_type": a.machine_type}
+    c["gcp"] = {"project": a.project, "zone": a.zone, "machine_type": a.machine_type,
+                "boot_disk_type": a.boot_disk_type}
     # Saved first: if create fails halfway, gcp-delete still finds the VMs.
     save(c)
     try:
@@ -173,6 +174,7 @@ def gcp_create(a):
             "gcloud", "compute", "instances", "create", *names, f"--project={a.project}", f"--zone={a.zone}",
             f"--machine-type={a.machine_type}", "--provisioning-model=STANDARD",
             "--image-family=debian-12", "--image-project=debian-cloud", "--boot-disk-size=50GB",
+            f"--boot-disk-type={a.boot_disk_type}",
             f"--metadata=ssh-keys=k3snix:{c['ssh_keys'][0]}", "--format=json"]))
     except SystemExit as e:
         raise SystemExit(f"{e}\nsome VMs may exist and are billed: hack/provision.py gcp-delete {a.name}")
@@ -361,6 +363,8 @@ def main(argv=None):
     g.add_argument("--project", required=True)
     g.add_argument("--zone", required=True)
     g.add_argument("--machine-type", default="n2-standard-4")
+    # gcloud's own default is pd-standard, whose throughput at 50 GB would limit the runs.
+    g.add_argument("--boot-disk-type", default="pd-balanced")
     g.add_argument("--workers", type=int, default=3)
     nc = sub.choices["netcup-init"]
     nc.add_argument("--server", type=host, required=True)
